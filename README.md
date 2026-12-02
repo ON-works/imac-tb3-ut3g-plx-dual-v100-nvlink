@@ -44,7 +44,7 @@ flowchart LR
 | [`windows/V100BridgeRequirements/`](windows/V100BridgeRequirements/README.md) | Bridge-only WDM filter driver source + verified `0.1.5.4` INF + build/test-sign/install/rollback scripts |
 | [`windows/dxgi-fence-proxy/`](windows/dxgi-fence-proxy/README.md) | App-local DX12 `dxgi.dll` pre-present fence proxy source (`dxgi_fence_proxy.cpp`, MASM thunks, `.def`) |
 | [`windows/scripts/`](windows/scripts/) | TCC/WDDM mode switcher, tray helper, locked workload launcher, and PCIe/boot diagnostics |
-| [`benchmarks/`](benchmarks/M1Max-vs-DualV100-Qwen2.5-7B-Benchmark-Report.md) | Cross-platform LLM inference benchmark report (M1 Max vs. Dual V100 `SM70`) |
+| [`benchmarks/`](benchmarks/README.md) | Full cross-OS benchmark suite (NVLink P2P, Qwen3.8-27B, Inkling-2-Mini, Qwen2.5-7B vs. M1 Max, GravityMark DX11/Vulkan/SFR/AFR/DX12, *Control* 4K DX12) |
 
 ## Safety, Deployment Boundaries & Privacy
 
