@@ -8,9 +8,19 @@ set -euo pipefail
 #   4. Regenerating /boot/grub/grub.cfg with update-grub
 #   5. Running grub-script-check and verify_grub_default.sh --mode stock
 
+AUTO_YES=0
+BACKUP_ARG=""
+for arg in "$@"; do
+    if [ "$arg" = "--yes" ]; then
+        AUTO_YES=1
+    elif [ -z "$BACKUP_ARG" ]; then
+        BACKUP_ARG="$arg"
+    fi
+done
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VERIFY_SCRIPT="${SCRIPT_DIR}/verify_grub_default.sh"
-BACKUP_DIR="${1:-${SCRIPT_DIR}/latest-grub-backup}"
+BACKUP_DIR="${BACKUP_ARG:-${SCRIPT_DIR}/latest-grub-backup}"
 
 GRUB_D_DIR="/etc/default/grub.d"
 ETC_GRUB_D="/etc/grub.d"
@@ -33,6 +43,17 @@ BACKUP_TEST_CFG="${BACKUP_DIR}/etc-default-grub.d.pre/99-v100-test.cfg"
 if [ ! -f "$BACKUP_TEST_CFG" ]; then
     echo "ERROR: Expected backup override not found: $BACKUP_TEST_CFG" >&2
     exit 1
+fi
+
+echo "=== PLANNED GRUB ROLLBACK ==="
+echo "  Restore from : ${BACKUP_TEST_CFG}"
+echo "  Remove files : ${GRUB_D_DIR}/99-v100-demand1.cfg, ${ETC_GRUB_D}/42_v100_demand1"
+if [ "$AUTO_YES" -ne 1 ]; then
+    read -r -p "Proceed with stock GRUB rollback and update-grub? [y/N] " ans
+    case "$ans" in
+        [Yy]) ;;
+        *) echo "Aborted."; exit 0 ;;
+    esac
 fi
 
 echo "=== 1. Restoring source configuration from ${BACKUP_DIR} ==="

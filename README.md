@@ -71,7 +71,7 @@ See [`benchmarks/README.md`](benchmarks/README.md) for full benchmark methodolog
 | [`docs/troubleshooting.md`](docs/troubleshooting.md) | Symptom-first troubleshooting guide & gotchas across Linux and Windows 11 |
 | [`docs/agent-orientation.md`](docs/agent-orientation.md) | Curated map of assets, verified conclusions, and permanent guardrails for engineers & AI agents |
 | [`linux/kernel-patches/`](linux/kernel-patches/README.md) | Ordered 4-patch Linux `6.8` stack (`01..04`), `CHECKSUMS.sha256`, and exact Ubuntu `6.8.0-149.149` build guide |
-| [`linux/harness/`](linux/harness/either_port_harness.c) | Standalone 17-case C verification harness for `v100_tb_mode=either` (`-Werror`, `17/17` PASS) |
+| [`linux/harness/`](linux/harness/either_port_harness.c) | Standalone 17-check C userspace logic simulator for `v100_tb_mode=either` (`-Werror`, complements hardware-verified boots) |
 | [`linux/scripts/`](linux/scripts/) | CUDA verification (`cuda_v100_verify.c`), `v100-safe-eject.sh`, hot-swap ergonomics setup, and GRUB helpers |
 | [`linux/llm-reference/`](linux/llm-reference/README.md) | BDF-independent GPU UUID resolver (`resolve_v100_gpus.py`), Open WebUI model switcher, and example config |
 | [`windows/V100BridgeRequirements/`](windows/V100BridgeRequirements/README.md) | Bridge-only WDM filter driver source + verified `0.1.5.4` INF + build/test-sign/install/rollback scripts |

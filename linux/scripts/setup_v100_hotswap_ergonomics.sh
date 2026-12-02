@@ -5,7 +5,7 @@
 #      preventing Xorg stale DRM fds (_nv000739kms shutdown oops) and allowing
 #      v100-safe-eject.sh to unload nvidia.ko cleanly.
 #   2. /etc/tmpfiles.d/v100-workload-lock.conf
-#      Ensures /run/v100-workload.lock is 0666 so both non-root model_switcher.py
+#      Ensures /run/v100-workload.lock is 0660 (root:<group>) so both non-root model_switcher.py
 #      (LOCK_SH) and root v100-safe-eject.sh (LOCK_EX) coordinate atomically.
 #   3. Coalesced udev -> systemd oneshot (v100-hotplug-ready.service)
 #      Automatically loads nvidia_uvm and starts nvidia-persistenced when 10de:1df2
@@ -133,8 +133,9 @@ echo "=== 4. Reloading systemd & udev rules ==="
 systemctl daemon-reload
 udevadm control --reload-rules
 
-echo "=== 5. Updating initramfs for isolated 6.8.12-v100either1 only ==="
-update-initramfs -u -k 6.8.12-v100either1
+TARGET_KREL="${V100_KREL:-$(uname -r)}"
+echo "=== 5. Updating initramfs for target kernel ${TARGET_KREL} ==="
+update-initramfs -u -k "${TARGET_KREL}"
 
 echo ""
 echo "=== PRIORITY 2 SETUP COMPLETE ==="

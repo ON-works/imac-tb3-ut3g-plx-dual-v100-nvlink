@@ -102,7 +102,7 @@ if ($tc.infverif) {
 Write-Host "[5/6] Preparing local test signing PFX (without modifying LocalMachine trust stores)..."
 $pfxPath = Join-Path $certDir "V100BridgeRequirements-Test.pfx"
 $cerPath = Join-Path $certDir "V100BridgeRequirements-Test.cer"
-$pfxPass = "V100LocalBuildOnly!"
+$pfxPass = if ($env:V100_PFX_PASSWORD) { $env:V100_PFX_PASSWORD } else { [Guid]::NewGuid().ToString("N") }
 $secPass = ConvertTo-SecureString -String $pfxPass -Force -AsPlainText
 
 if (-not (Test-Path $pfxPath)) {

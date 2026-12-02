@@ -12,8 +12,11 @@ import subprocess
 import tempfile
 import unittest
 
-RESOLVER = os.path.expanduser("~/v100-llm/bin/resolve_v100_gpus.py")
-LIVE_FIXTURE = os.path.expanduser("~/v100-llm/bin/fixtures/live-demand1-06_01")
+RESOLVER = str(Path(__file__).resolve().parent / "resolve_v100_gpus.py")
+LIVE_FIXTURE = os.environ.get(
+    "V100_LIVE_FIXTURE",
+    os.path.expanduser("~/v100-llm/bin/fixtures/live-demand1-06_01"),
+)
 
 spec = importlib.util.spec_from_file_location("resolve_v100_gpus", RESOLVER)
 mod = importlib.util.module_from_spec(spec)
@@ -22,6 +25,8 @@ spec.loader.exec_module(mod)
 
 class TestResolveV100Gpus(unittest.TestCase):
     def clone_fixture(self) -> str:
+        if not os.path.isdir(LIVE_FIXTURE):
+            self.skipTest(f"Local live fixture not present: {LIVE_FIXTURE}")
         tmp = tempfile.mkdtemp(prefix="v100-guard-test-")
         dst = os.path.join(tmp, "fix")
         shutil.copytree(LIVE_FIXTURE, dst, symlinks=True)
@@ -43,6 +48,8 @@ class TestResolveV100Gpus(unittest.TestCase):
         return subprocess.run(cmd, capture_output=True, text=True)
 
     def test_01_live_fixture_passes_and_preserves_stdout_formats(self):
+        if not os.path.isdir(LIVE_FIXTURE):
+            self.skipTest(f"Local live fixture not present: {LIVE_FIXTURE}")
         r_csv = self.run_guard(LIVE_FIXTURE, ["--select", "AB", "--format", "csv"])
         self.assertEqual(r_csv.returncode, 0, r_csv.stderr)
         self.assertEqual(

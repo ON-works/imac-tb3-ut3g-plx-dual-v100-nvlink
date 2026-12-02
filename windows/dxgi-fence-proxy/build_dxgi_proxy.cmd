@@ -1,8 +1,13 @@
 @echo off
-call G:\BuildEnv\SetupBuildEnv.cmd amd64 >nul
-set "INCLUDE=%INCLUDE%;G:\Program Files\Windows Kits\10\Include\10.0.22621.0\um;G:\Program Files\Windows Kits\10\Include\10.0.22621.0\shared;G:\Program Files\Windows Kits\10\Include\10.0.22621.0\ucrt"
-set "LIB=%LIB%;G:\Program Files\Windows Kits\10\Lib\10.0.22621.0\um\x64;G:\Program Files\Windows Kits\10\Lib\10.0.22621.0\ucrt\x64"
-set "DIR=D:\v100-logs\windows\control-dx12-managed-20261201\stage2-dxgi-proxy"
+setlocal
+if "%EWDK_DIR%"=="" set "EWDK_DIR=G:"
+if "%KIT_VER%"=="" set "KIT_VER=10.0.22621.0"
+set "DIR=%~dp0"
+if "%DIR:~-1%"=="\" set "DIR=%DIR:~0,-1%"
+
+call "%EWDK_DIR%\BuildEnv\SetupBuildEnv.cmd" amd64 >nul
+set "INCLUDE=%INCLUDE%;%EWDK_DIR%\Program Files\Windows Kits\10\Include\%KIT_VER%\um;%EWDK_DIR%\Program Files\Windows Kits\10\Include\%KIT_VER%\shared;%EWDK_DIR%\Program Files\Windows Kits\10\Include\%KIT_VER%\ucrt"
+set "LIB=%LIB%;%EWDK_DIR%\Program Files\Windows Kits\10\Lib\%KIT_VER%\um\x64;%EWDK_DIR%\Program Files\Windows Kits\10\Lib\%KIT_VER%\ucrt\x64"
 
 ml64.exe /nologo /c /Fo"%DIR%\dxgi_thunks.obj" "%DIR%\dxgi_thunks.asm"
 if errorlevel 1 exit /b %ERRORLEVEL%

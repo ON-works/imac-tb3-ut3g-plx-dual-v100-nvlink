@@ -12,6 +12,7 @@ Minimal Windows 11 WDM lower filter driver that injects the missing 64-bit prefe
   - `PCI\VEN_10B5&DEV_8749&SUBSYS_874910B5&REV_CA` (PLX PEX8749 switch bridges)
 - **Permanent Guardrail:** Never add endpoint HWIDs (`PCI\VEN_10DE&DEV_1DF2` or `PCI\VEN_8086&DEV_A170`) to the INF. Endpoint matching triggers a 27-device `ACPI\PNP0A08\0` `Event 1020` rebalance cascade and `ID 1011` surprise removals of USB/Bluetooth/Wi-Fi.
 - **Tested Driver Pairing:** Official unmodified WHQL NVIDIA Data Center **`539.41`** (`31.0.15.3941`), with `Plx8000_DMA` and `PlxSvc` disabled (`Start=4`).
+- **Default Parameters (`0.1.5.4`):** The shipped INF defaults to verified active production parameters (`Mode=1`, `TargetRoleMask=0x3E`, `AllowIrpPathMask=0x02` for `IRP_MN_FILTER_RESOURCE_REQUIREMENTS`). For `UPSTREAM_TB3`, `V100BridgeRequirements.c` explicitly adjusts the pad spec (`0x100b000000 → 0x200b000000`) to preserve upstream bridge headroom. To run observe-only before mutating, set `Mode=0` in the INF or registry before enabling.
 
 ## Security Impact & Deployment Boundaries
 
