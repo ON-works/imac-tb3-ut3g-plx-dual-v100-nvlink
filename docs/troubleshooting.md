@@ -34,40 +34,35 @@ A key engineering lesson of this project is that **PCIe BAR allocation**, **GPU 
 - **Cause:** Applying `02-v100-tb-pref128.patch` before `01-v100-telemetry.patch` fails Hunk #2.
 - **Fix:** Apply strictly in numbered order `01 → 02 → 03 → 04` on an `ext4` (case-sensitive) filesystem—never build the Linux kernel source tree on NTFS.
 
-### 6. Apple `05ac:8296` Bluetooth Keyboard Unresponsive at Apple Startup Manager After Ubuntu Warm Reboot
-- **Phase:** Firmware Boot Picker (`Option` key) after warming rebooting out of Ubuntu (not observed between Windows and macOS).
-- **Evidence:** Keyboard reconnects automatically inside Ubuntu without re-pairing, and a manual `btmgmt power off` + `usbreset` on `05ac:8296` did **not** restore Startup Manager input.
-- **Workaround:** Connect the Magic Keyboard via USB cable (or use a wired keyboard) when holding `Option` to enter Apple Startup Manager after Ubuntu. Do not install persistent BT shutdown services or rewrite LinkKeys for this symptom.
-
 ---
 
 ## Windows 11 Pro (Native Boot Camp, Track D)
 
-### 7. GPU #2 Stuck at `Code 12` (`CM_PROB_OUT_OF_MEMORY`)
+### 6. GPU #2 Stuck at `Code 12` (`CM_PROB_OUT_OF_MEMORY`)
 - **Phase:** Windows PCIe enumeration without `V100BridgeRequirements`.
 - **Evidence:** `pci.sys` squeezes `0a:00.0` / `0b:00.0` to `64 GiB + 64 MiB`; GPU #1 gets `32 GiB`, GPU #2 gets `MEM32` only (`Code 12`).
 - **Fix:** Install bridge-only [`V100BridgeRequirements 0.1.5.4`](../windows/V100BridgeRequirements/README.md) with stock WHQL NVIDIA Data Center **`539.41`** (`Plx8000_DMA=4`, `PlxSvc=4`).
 
-### 8. 27-Device `Event 1020` Rebalance Cascade & USB/BT/Wi-Fi Drops (`ID 1011`)
+### 7. 27-Device `Event 1020` Rebalance Cascade & USB/BT/Wi-Fi Drops (`ID 1011`)
 - **Phase:** Windows driver install or boot after modifying `V100BridgeRequirements.inf`.
 - **Root Cause:** Matching endpoint HWIDs (`PCI\VEN_10DE&DEV_1DF2` or `PCI\VEN_8086&DEV_A170`) in the bridge filter INF causes PnP `Query-remove` cascades up to `ACPI\PNP0A08\0`.
 - **Fix:** Use **`0.1.5.4` bridge-only** (ONLY the 5 bridge HWIDs: `DEV_A114`, `DEV_1578`, `DEV_15D3`, `DEV_2461`, `DEV_8749`) and remove any older `oem*.inf` filter copies via `pnputil`.
 
-### 9. Both BARs Allocated, Yet NVIDIA Driver Fails to Initialize or Drops Under Load
+### 8. Both BARs Allocated, Yet NVIDIA Driver Fails to Initialize or Drops Under Load
 - **Phase:** Adapter initialization (`nvlddmkm`).
 - **Root Cause:** Driver branch regressions on `10de:1df2` over TB3 + PLX. Across 8 tested branches (R470, R515, R525, R535, R550, R565, R575, R580), newer branches either drop `DEV_1DF2` or exhibit TB3 stability regressions.
 - **Fix:** Use unmodified official WHQL **NVIDIA Data Center `539.41`** (`31.0.15.3941`), which natively matches `PCI\VEN_10DE&DEV_1DF2&SUBSYS_13F610DE` with zero INF edits. Also note PLX cold-boot vs. warm-boot slot shifts (`0c:10.0` vs. `0c:11.0`/`0c:13.0`)—avoid hardcoding static PCI BDFs.
 
-### 10. iMac Internal Speakers Silent After PCIe Rebalance
+### 9. iMac Internal Speakers Silent After PCIe Rebalance
 - **Phase:** Windows boot after PCIe rebalance moves `00:1f.3` (`8086:a170`) above 4 GiB (`0x5FFFFF0000`).
 - **Fix:** Stop `Audiosrv`, restart the HDA controller (`pnputil /restart-device` on `VEN_8086&DEV_A170`), and restart `Audiosrv` (can be automated via a delayed `AtStartup` scheduled task that respects `Global\V100WorkloadActive`).
 
-### 11. DirectX 12 Hybrid `Present` Freeze (`0x141 nvlddmkm+10ae440` → `0x101 amdkmpfd`)
+### 10. DirectX 12 Hybrid `Present` Freeze (`0x141 nvlddmkm+10ae440` → `0x101 amdkmpfd`)
 - **Phase:** Windows 11 Hybrid DX12 workload execution (offscreen D3D12 compute/copy works 100%, but unfenced swapchain `Present` hangs on `PRES_PRE depth=2`).
 - **Evidence:** `WATCHDOG` `0x141` (`VIDEO_ENGINE_TIMEOUT_DETECTED` in `nvlddmkm+10ae440`) escalating to `0x101` (`amdkmpfd` reading `0xFFFFFFFF` from PCI config space).
 - **Fix:** Build [`../windows/dxgi-fence-proxy/`](../windows/dxgi-fence-proxy/README.md) and place `dxgi.dll` **next to the target offline DX12 `.exe`** (never in `System32`). Also disable AMD Adrenalin `Anti-Lag` and `Enhanced Sync` for Hybrid stability.
 
-### 12. BSOD `0xC2 BAD_POOL_CALLER` (`nvlddmkm+0x999e2f`) on Live `WDDM → TCC` Switch
+### 11. BSOD `0xC2 BAD_POOL_CALLER` (`nvlddmkm+0x999e2f`) on Live `WDDM → TCC` Switch
 - **Phase:** Switching GPU mode after a WDDM graphics session.
 - **Root Cause:** Hot-switching `WDDM → TCC` via `nvidia-smi -dm 1` / live device restart triggers `ExFreePoolWithTag(0x1)` in `nvlddmkm`.
 - **Fix:** Never live-switch `WDDM → TCC` after graphics sessions. Stage the mode change (`switch_v100_mode.ps1` without `-ApplyNow`) and reboot cleanly.

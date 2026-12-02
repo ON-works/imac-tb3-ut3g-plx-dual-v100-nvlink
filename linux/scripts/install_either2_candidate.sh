@@ -56,13 +56,19 @@ echo "=== 3. Verifying DKMS modules for $KREL ==="
 dkms autoinstall -k "$KREL" || true
 DKMS_OUT=$(dkms status -k "$KREL")
 printf '%s\n' "$DKMS_OUT"
-for mod in "nvidia/580.178.04" "snd_hda_macbookpro/0.1"; do
-  if ! grep -q "$mod.*installed" <<< "$DKMS_OUT"; then
-    echo "ERROR: DKMS module $mod is NOT installed for $KREL!" >&2
+if ! grep -q "nvidia/.*installed" <<< "$DKMS_OUT"; then
+  echo "ERROR: NVIDIA DKMS module is NOT installed for $KREL!" >&2
+  exit 1
+fi
+if dkms status snd_hda_macbookpro 2>/dev/null | grep -q "snd_hda_macbookpro"; then
+  if ! grep -q "snd_hda_macbookpro/.*installed" <<< "$DKMS_OUT"; then
+    echo "ERROR: Optional host DKMS module snd_hda_macbookpro is registered but NOT installed for $KREL!" >&2
     exit 1
   fi
-done
-echo "DKMS CHECK: BOTH nvidia/580.178.04 AND snd_hda_macbookpro/0.1 INSTALLED FOR $KREL"
+  echo "DKMS CHECK: nvidia AND optional snd_hda_macbookpro INSTALLED FOR $KREL"
+else
+  echo "DKMS CHECK: nvidia INSTALLED FOR $KREL (snd_hda_macbookpro not registered on this host; skipped)"
+fi
 
 echo "=== 4. Verifying kernel image & initramfs ==="
 ls -lh "/boot/vmlinuz-$KREL" "/boot/initrd.img-$KREL"

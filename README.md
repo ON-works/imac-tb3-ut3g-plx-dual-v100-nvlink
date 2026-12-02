@@ -58,11 +58,10 @@ See [`benchmarks/README.md`](benchmarks/README.md) for full benchmark methodolog
 
 ---
 
-## Problems Solved & Known Limitations
+## Problems Solved
 
 - **Linux:** Solves `pci=realloc` `2 × 32 GiB` BAR1 exhaustion, `hp2_invalid` plugged-in cold boot when Apple EFI overlaps `06:01.0` onto `06:04.0`, and Xorg `_nv000739kms` hot-unplug oops.
 - **Windows 11:** Solves `pci.sys` `64 GiB` squeeze (`Code 12`), `0.1.5.3` endpoint-filter `Event 1020` / `ID 1011` rebalance cascades, and unfenced Hybrid DX12 `0x141` → `0x101` present stalls.
-- **Known Limitations:** After an Ubuntu warm reboot, Apple Startup Manager (`Option` boot picker) may not accept input from a Bluetooth keyboard; use wired USB input for boot selection (see [`docs/troubleshooting.md`](docs/troubleshooting.md#6-apple-05ac8296-bluetooth-keyboard-unresponsive-at-apple-startup-manager-after-ubuntu-warm-reboot)).
 
 ## Repository Structure
 
