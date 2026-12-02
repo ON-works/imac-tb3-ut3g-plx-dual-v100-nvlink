@@ -13,7 +13,8 @@ This document distills the verified hardware topology, PCIe resource-allocation 
   - `0000:06:01.0` (`8086:15d3`) → TB3 Downstream Hotplug Port #1
   - `0000:06:04.0` (`8086:15d3`) → TB3 Downstream Hotplug Port #2
 - **External Enclosure:**
-  - `ADT-Link UT4G` (USB4 / TB3, ASMedia `1b21:2461` upstream + downstream bridges)
+  - **Verified hardware:** `ADT-Link UT3G V1.4` (silkscreen `T3G`, USB4 / TB3, ASMedia `ASM2464PD` `1b21:2461` upstream + downstream bridges). Note: ADT-Link firmware reports `device_name = UT4G` in Thunderbolt `sysfs` on `UT3G` boards.
+  - **Expected compatible:** `ADT-Link UT4G` (`T4G`) and other `ASM2464PD` (`1b21:2461`) docks use the same PCIe bridge controller and are architecturally compatible with both the Linux kernel patches and Windows `V100BridgeRequirements` (`PCI\VEN_1B21&DEV_2461`).
   - `PLX PEX8749` (`10b5:8749`) PCIe Gen3 switch
   - `2 × NVIDIA Tesla PG503-216` (`10de:1df2`, `SM_70`, `32 GiB` HBM2 each, **`32 GiB` 64-bit prefetchable BAR1** + `16 MiB` `MEM32` BAR0 + `32 MiB` `PREF64` BAR3 per GPU)
   - **Interconnect:** All **6× NVLink 2.0 (`NV6`)** lanes active between the two SXM2 GPUs (`6 × 25.781 GB/s` raw).

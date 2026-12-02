@@ -1,6 +1,6 @@
 # Dual Tesla V100 SXM2 over Thunderbolt 3 & PLX PEX8749 (Linux + Windows 11)
 
-Verified, source-only Linux and Windows 11 solutions for running **two large-BAR GPUs** (`2 × 32 GiB` 64-bit prefetchable BAR1 — specifically **Dual NVIDIA Tesla V100 SXM2 32GB / `PG503-216`**, PCI `10de:1df2`, linked by **6× NVLink 2.0** lanes) inside a **PLX PEX8749 (`10b5:8749`)** switch enclosure connected via **Thunderbolt 3** (`ADT-Link UT4G`, ASMedia `1b21:2461`) to an **Apple `iMac18,3`** (Intel Alpine Ridge `8086:1578` / `8086:15d3`).
+Verified, source-only Linux and Windows 11 solutions for running **two large-BAR GPUs** (`2 × 32 GiB` 64-bit prefetchable BAR1 — specifically **Dual NVIDIA Tesla V100 SXM2 32GB / `PG503-216`**, PCI `10de:1df2`, linked by **6× NVLink 2.0** lanes) inside a **PLX PEX8749 (`10b5:8749`)** switch enclosure connected via **Thunderbolt 3** (`ADT-Link UT3G V1.4` / `T3G`, ASMedia `ASM2464PD` `1b21:2461` — reports `device_name = UT4G` in Thunderbolt `sysfs`; architecturally compatible with `ADT-Link UT4G` / `T4G` and other `ASM2464PD` docks) to an **Apple `iMac18,3`** (Intel Alpine Ridge `8086:1578` / `8086:15d3`).
 
 ## Hardware Topology
 
@@ -9,9 +9,9 @@ flowchart LR
     HOST["Host: iMac18,3<br/>RP 00:1c.4 (8086:a114)"] --> TB_UP["Alpine Ridge TB3<br/>05:00.0 (8086:1578)"]
     TB_UP --> PORT1["TB3 Port #1<br/>06:01.0 (8086:15d3)"]
     TB_UP --> PORT2["TB3 Port #2<br/>06:04.0 (8086:15d3)"]
-    PORT1 -. "Hot-swap / Cold-boot<br/>(either port on Linux)" .-> UT4G["ADT-Link UT4G<br/>ASMedia 1b21:2461"]
-    PORT2 -. "Hot-swap / Cold-boot" .-> UT4G
-    UT4G --> PLX["PLX PEX8749 Switch<br/>10b5:8749"]
+    PORT1 -. "Hot-swap / Cold-boot<br/>(either port on Linux)" .-> UT3G["ADT-Link UT3G (T3G) / UT4G<br/>ASMedia ASM2464PD (1b21:2461)"]
+    PORT2 -. "Hot-swap / Cold-boot" .-> UT3G
+    UT3G --> PLX["PLX PEX8749 Switch<br/>10b5:8749"]
     PLX --> GPU0["Tesla V100 SXM2 32GB<br/>10de:1df2 (32 GiB BAR1)"]
     PLX --> GPU1["Tesla V100 SXM2 32GB<br/>10de:1df2 (32 GiB BAR1)"]
     GPU0 <== "6x NVLink 2.0 (NV6)<br/>112 GB/s uni / 289.9 GB/s bidir" ==> GPU1

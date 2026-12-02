@@ -8,7 +8,7 @@ Minimal Windows 11 WDM lower filter driver that injects the missing 64-bit prefe
   - `PCI\VEN_8086&DEV_A114&SUBSYS_72708086&REV_F1` (Host Root Port `00:1c.4`)
   - `PCI\VEN_8086&DEV_1578&SUBSYS_00008086&REV_02` (Alpine Ridge TB3 Upstream `05:00.0`)
   - `PCI\VEN_8086&DEV_15D3&SUBSYS_00008086&REV_02` (Alpine Ridge TB3 Downstream `06:01.0` / `06:04.0`)
-  - `PCI\VEN_1B21&DEV_2461` (ADT-Link UT4G ASMedia PCIe bridges)
+  - `PCI\VEN_1B21&DEV_2461` (ADT-Link UT3G / UT4G ASMedia ASM2464PD PCIe bridges)
   - `PCI\VEN_10B5&DEV_8749&SUBSYS_874910B5&REV_CA` (PLX PEX8749 switch bridges)
 - **Permanent Guardrail:** Never add endpoint HWIDs (`PCI\VEN_10DE&DEV_1DF2` or `PCI\VEN_8086&DEV_A170`) to the INF. Endpoint matching triggers a 27-device `ACPI\PNP0A08\0` `Event 1020` rebalance cascade and `ID 1011` surprise removals of USB/Bluetooth/Wi-Fi.
 - **Tested Driver Pairing:** Official unmodified WHQL NVIDIA Data Center **`539.41`** (`31.0.15.3941`), with `Plx8000_DMA` and `PlxSvc` disabled (`Start=4`).
