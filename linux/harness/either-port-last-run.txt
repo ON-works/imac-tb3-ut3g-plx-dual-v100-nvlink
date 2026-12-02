@@ -1,0 +1,129 @@
+================================================================================
+Dual-V100 Automatic Either-Port Offline Sizing & Recursive Placement Simulator
+================================================================================
+
+[TEST 1] Reproduce 6.8-v100demand1 Single-Port (06:01.0 = 128 GiB @ 32 GiB)
+  [EXACT KERNEL FORMULA] 05:00.0 PREF: demand=0x2000200000 size0=0x2400000000 (144 GiB) size1=0x2400000000 min_align=0x400000000 (16 GiB) children_add=0x400000
+  PASS: Matches 6.8-v100demand1/kernel.txt V100TRACE byte-for-byte.
+
+[TEST 2] Design 2 Dual Prepared Ports (2 x 96 GiB @ 32 GiB PREF + 06:02.0 2 MiB)
+  [EXACT KERNEL FORMULA] Stock parent win_align (1 MiB -> derived 16 GiB):
+    05:00.0 PREF: demand=0x3000100000 size0=0x3400000000 (208 GiB) size1=0x3400000000 min_align=0x400000000 (16 GiB) children_add=0x200000
+  [EXACT KERNEL FORMULA] Hardened parent win_align (32 GiB):
+    05:00.0 PREF: demand=0x3000100000 size0=0x3800000000 (224 GiB) size1=0x3800000000 min_align=0x800000000 (32 GiB) children_add=0x200000
+  Root PREF placement:
+    00:1c.4 / 05:00.0 : [0x4000000000 - 0x73ffffffff] (208 GiB)
+    06:01.0 (hp0)     : [0x4000000000 - 0x57ffffffff] (96 GiB)
+    06:04.0 (hp1)     : [0x5800000000 - 0x6fffffffff] (96 GiB)
+    06:02.0 (xHCI)    : [0x7000000000 - 0x70001fffff] (2 MiB)
+    00:1f.3 BAR4      : [0x7400000000 - 0x740000ffff] (64 KiB)
+
+  --- Candidate HP MEM = 48 MiB @ 16 MiB inside existing 05:00.0 [0x92800000-0xa09fffff] ---
+    06:01.0 MEM : [0x93000000 - 0x95ffffff] (48 MiB)
+    06:04.0 MEM : [0x96000000 - 0x98ffffff] (48 MiB)
+  [Enclosure on Port 1 (06:01.0)] ok=1
+    09:00.0 -> 0a:00.0 : MEM [0x93000000 - 0x957fffff] PREF [0x4000000000 - 0x57ffffffff]
+    0b:00.0 PLX up     : MEM [0x93000000 - 0x94ffffff] PREF [0x4000000000 - 0x57ffffffff] BAR0 [0x95000000 - 0x9503ffff]
+    0b:00.1..4 DMA BARs: [0x95040000 - 0x95047fff]
+    PLX dn0 + GPU0     : MEM [0x93000000 - 0x93ffffff] BAR1 [0x4000000000 - 0x47ffffffff] BAR3 [0x4800000000 - 0x4801ffffff]
+    PLX dn1 + GPU1     : MEM [0x94000000 - 0x94ffffff] BAR1 [0x5000000000 - 0x57ffffffff] BAR3 [0x4c00000000 - 0x4c01ffffff]
+  [Enclosure on Port 2 (06:04.0)] ok=1
+    09:00.0 -> 0a:00.0 : MEM [0x96000000 - 0x987fffff] PREF [0x5800000000 - 0x6fffffffff]
+    0b:00.0 PLX up     : MEM [0x96000000 - 0x97ffffff] PREF [0x5800000000 - 0x6fffffffff] BAR0 [0x98000000 - 0x9803ffff]
+    0b:00.1..4 DMA BARs: [0x98040000 - 0x98047fff]
+    PLX dn0 + GPU0     : MEM [0x96000000 - 0x96ffffff] BAR1 [0x5800000000 - 0x5fffffffff] BAR3 [0x6000000000 - 0x6001ffffff]
+    PLX dn1 + GPU1     : MEM [0x97000000 - 0x97ffffff] BAR1 [0x6800000000 - 0x6fffffffff] BAR3 [0x6400000000 - 0x6401ffffff]
+
+  --- Candidate HP MEM = 64 MiB @ 16 MiB inside existing 05:00.0 [0x92800000-0xa09fffff] ---
+    06:01.0 MEM : [0x93000000 - 0x96ffffff] (64 MiB)
+    06:04.0 MEM : [0x97000000 - 0x9affffff] (64 MiB)
+  [Enclosure on Port 1 (06:01.0)] ok=1
+    09:00.0 -> 0a:00.0 : MEM [0x93000000 - 0x957fffff] PREF [0x4000000000 - 0x57ffffffff]
+    0b:00.0 PLX up     : MEM [0x93000000 - 0x94ffffff] PREF [0x4000000000 - 0x57ffffffff] BAR0 [0x95000000 - 0x9503ffff]
+    0b:00.1..4 DMA BARs: [0x95040000 - 0x95047fff]
+    PLX dn0 + GPU0     : MEM [0x93000000 - 0x93ffffff] BAR1 [0x4000000000 - 0x47ffffffff] BAR3 [0x4800000000 - 0x4801ffffff]
+    PLX dn1 + GPU1     : MEM [0x94000000 - 0x94ffffff] BAR1 [0x5000000000 - 0x57ffffffff] BAR3 [0x4c00000000 - 0x4c01ffffff]
+  [Enclosure on Port 2 (06:04.0)] ok=1
+    09:00.0 -> 0a:00.0 : MEM [0x97000000 - 0x997fffff] PREF [0x5800000000 - 0x6fffffffff]
+    0b:00.0 PLX up     : MEM [0x97000000 - 0x98ffffff] PREF [0x5800000000 - 0x6fffffffff] BAR0 [0x99000000 - 0x9903ffff]
+    0b:00.1..4 DMA BARs: [0x99040000 - 0x99047fff]
+    PLX dn0 + GPU0     : MEM [0x97000000 - 0x97ffffff] BAR1 [0x5800000000 - 0x5fffffffff] BAR3 [0x6000000000 - 0x6001ffffff]
+    PLX dn1 + GPU1     : MEM [0x98000000 - 0x98ffffff] BAR1 [0x6800000000 - 0x6fffffffff] BAR3 [0x6400000000 - 0x6401ffffff]
+
+[TEST 3 & 4] Reversed Host-Port Order (06:04.0 before 06:01.0) & Reversed PLX/GPU Order (0c:13 before 0c:08)
+  [06:01.0 (upper window, reversed GPU order)] ok=1
+    09:00.0 -> 0a:00.0 : MEM [0x96000000 - 0x987fffff] PREF [0x5800000000 - 0x6fffffffff]
+    0b:00.0 PLX up     : MEM [0x96000000 - 0x97ffffff] PREF [0x5800000000 - 0x6fffffffff] BAR0 [0x98000000 - 0x9803ffff]
+    0b:00.1..4 DMA BARs: [0x98040000 - 0x98047fff]
+    PLX dn0 + GPU0     : MEM [0x96000000 - 0x96ffffff] BAR1 [0x5800000000 - 0x5fffffffff] BAR3 [0x6000000000 - 0x6001ffffff]
+    PLX dn1 + GPU1     : MEM [0x97000000 - 0x97ffffff] BAR1 [0x6800000000 - 0x6fffffffff] BAR3 [0x6400000000 - 0x6401ffffff]
+  [06:04.0 (lower window, reversed GPU order)] ok=1
+    09:00.0 -> 0a:00.0 : MEM [0x93000000 - 0x957fffff] PREF [0x4000000000 - 0x57ffffffff]
+    0b:00.0 PLX up     : MEM [0x93000000 - 0x94ffffff] PREF [0x4000000000 - 0x57ffffffff] BAR0 [0x95000000 - 0x9503ffff]
+    0b:00.1..4 DMA BARs: [0x95040000 - 0x95047fff]
+    PLX dn0 + GPU0     : MEM [0x93000000 - 0x93ffffff] BAR1 [0x4000000000 - 0x47ffffffff] BAR3 [0x4800000000 - 0x4801ffffff]
+    PLX dn1 + GPU1     : MEM [0x94000000 - 0x94ffffff] BAR1 [0x5000000000 - 0x57ffffffff] BAR3 [0x4c00000000 - 0x4c01ffffff]
+
+[TEST 5] Unrelated Thunderbolt Endpoint (16 MiB MEM, 64 MiB PREF) on Other Port
+  Other port endpoint assigned: ok=1 MEM=[0x96000000-0x96ffffff] PREF=[0x5800000000-0x5803ffffff]
+
+[TEST 6] Odd-16GiB Start Analysis (0x4400000000: 208 GiB vs 192 GiB Parent Window)
+  208 GiB 05:00.0 at odd 16 GiB [0x4400000000-0x77ffffffff]: assign_ok=1
+    06:01.0 (96G @ 32G): [0x4800000000 - 0x5fffffffff]
+    06:04.0 (96G @ 32G): [0x6000000000 - 0x77ffffffff]
+    06:02.0 (2M @ 1M)  : [0x4400000000 - 0x44001fffff] (placed in lower 16G alignment hole [0x4400000000-0x47ffffffff]!)
+  192 GiB 05:00.0 at odd 16 GiB [0x4400000000-0x73ffffffff]: assign_ok=0 (expected 0: 16G alignment pad overflows 192G)
+
+[TEST 7] Fragmented 05:00.0 MEM Capacity (138 MiB Free Across Three 46 MiB Islands < 2 x 48 MiB)
+  Fragmented parent MEM dry-run check: assign_ok=0 (expected 0 -> ABORTED_PRE_MUTATION)
+
+[TEST 8] Residual old_size Trap in pci_bridge_release_resources() + calculate_memsize()
+  With residual old_size=118 MiB : calculate_memsize(min=48M, align=16M) = 0x8000000 (128 MiB)
+  With cleared  old_size=1 (->0) : calculate_memsize(min=48M, align=16M) = 0x3000000 (48 MiB)
+
+[TEST 9] Unaligned 40 MiB Host-Port Window Starting at 0x92a00000 (+2 MiB mod 8 MiB)
+  40 MiB @ 0x92a00000 result: ok=0 (09:00.0_mem allocation inside hp_mem failed)
+
+[TEST 10] Pre-Mutation Guards: Already-Populated Port at Boot & Transactional Abort
+  Port1 empty=1, Port2 empty=0 -> state=ABORTED_PRE_MUTATION (zero resources released when !pre_mutation_ok)
+
+[TEST 11] Subordinate Bus Range Check ([bus 09-3e] = 54 buses vs Narrow [bus 42-45] = 4 buses)
+  Real iMac18,3 bus ranges: 06:01.0=[09-3e] (54), 06:04.0=[3f-74] (54) -> ok=1
+  Narrow synthetic range  : [42-45] (4 < 6 required) -> ok=0 (expected 0 -> ABORTED_PRE_MUTATION)
+
+[TEST 12] Kernel Parameter Precedence & Malformed Flag Matrix
+  case 1 (mode=NULL, pref128=1, dist=demand) -> eff_mode=pref128, eff_dist=demand [PASS]
+  case 2 (mode=NULL, pref128=NULL, dist=NULL) -> eff_mode=off, eff_dist=stock [PASS]
+  case 3 (mode=either, pref128=NULL, dist=NULL) -> eff_mode=either, eff_dist=demand [PASS]
+  case 4 (mode=either, pref128=1, dist=demand) -> eff_mode=either, eff_dist=demand [PASS]
+  case 5 (mode=off, pref128=1, dist=demand) -> eff_mode=off, eff_dist=stock [PASS]
+  case 6 (mode=pref128, pref128=0, dist=demand) -> eff_mode=pref128, eff_dist=demand [PASS]
+  case 7 (mode=bogus_val, pref128=1, dist=demand) -> eff_mode=off, eff_dist=stock [PASS]
+
+[TEST 13] Root 64-bit Aperture Free-Gap Check (Real HDA 0x7fffff0000 vs Blocker)
+  Real HDA @ 0x7fffff0000 (64 KiB): free_gap_ok=1 (expected 1)
+  Mid-aperture blocker @ 0x5800000000: free_gap_ok=0 (expected 0 -> aborted_pre_mutation)
+
+[TEST 14] Release-Before-Reset Guard (Detached vs Linked vs Populated)
+  detached_reset=1 linked_preserved=1 populated_preserved=1 [PASS]
+
+[TEST 15] Sysfs Effective vs Requested Policy Separation
+  state=active               -> mode=either dist_policy=demand active_ports='0000:06:01.0,0000:06:04.0' [PASS]
+  state=aborted_pre_mutation -> mode=off    dist_policy=stock  active_ports='' [PASS]
+  state=failed_post_mutation -> mode=off    dist_policy=stock  active_ports='' [PASS]
+
+[TEST 16] Partial Release Failure After One Successful Release
+  hp1_released=1 hp2_stuck_preserved=1 state=failed_post_mutation eff_mode=off eff_dist=stock [PASS]
+
+[TEST 17] Narrow Empty-Window Validation Contract (either2 Cold-Boot Fix)
+  case zero_mem_only_clean      -> ok=1 expected=1 [PASS]
+  case zero_pref_only_clean     -> ok=1 expected=1 [PASS]
+  case both_zero_efi_conflict   -> ok=1 expected=1 [PASS]
+  case zero_mem_still_linked    -> ok=0 expected=0 [PASS]
+  case zero_pref_has_child      -> ok=0 expected=0 [PASS]
+  case both_zero_sub_populated  -> ok=0 expected=0 [PASS]
+  case both_zero_no_pref64_cap  -> ok=0 expected=0 [PASS]
+
+================================================================================
+SUMMARY: failures=0
+================================================================================

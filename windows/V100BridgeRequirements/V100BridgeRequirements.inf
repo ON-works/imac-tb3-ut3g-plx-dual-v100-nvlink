@@ -1,0 +1,73 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Extension
+ClassGuid   = {e2f84ce7-8efa-411c-aa69-97454ca4cb57}
+Provider    = %ProviderName%
+ExtensionId = {9D7B4A10-10DE-1DF2-8749-560106010001}
+CatalogFile = V100BridgeRequirements.cat
+DriverVer   = 11/30/2026,0.1.5.4
+PnpLockdown = 1
+
+[DestinationDirs]
+V100_DriverCopy = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+V100BridgeRequirements.sys = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTamd64.10.0
+
+[Standard.NTamd64.10.0]
+; Target ONLY the 5 bridge HWIDs (TB3 upstream 00:1c.4/05:00.0 + Alpine Ridge 06:01.0 + ASMedia + PLX)
+; Pure-passthrough diagnostic endpoint matches (10DE:1DF2 V100 and 8086:A170 HDA) removed in 0.1.5.4
+%DeviceDesc% = V100BridgeReq_Install, PCI\VEN_8086&DEV_A114&SUBSYS_72708086&REV_F1
+%DeviceDesc% = V100BridgeReq_Install, PCI\VEN_8086&DEV_1578&SUBSYS_00008086&REV_02
+%DeviceDesc% = V100BridgeReq_Install, PCI\VEN_8086&DEV_15D3&SUBSYS_00008086&REV_02
+%DeviceDesc% = V100BridgeReq_Install, PCI\VEN_1B21&DEV_2461&SUBSYS_24611B21&REV_00
+%DeviceDesc% = V100BridgeReq_Install, PCI\VEN_10B5&DEV_8749&SUBSYS_874910B5&REV_CA
+
+[V100BridgeReq_Install.NT]
+CopyFiles = V100_DriverCopy
+
+[V100_DriverCopy]
+V100BridgeRequirements.sys
+
+[V100BridgeReq_Install.NT.Filters]
+AddFilter = V100BridgeRequirements,, V100_UpperFilter_Section
+
+[V100_UpperFilter_Section]
+FilterPosition = Upper
+
+[V100BridgeReq_Install.NT.Services]
+AddService = V100BridgeRequirements,, V100_Service_Install
+
+[V100_Service_Install]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
+StartType     = 3 ; SERVICE_DEMAND_START
+ErrorControl  = 0 ; SERVICE_ERROR_IGNORE (safe non-blocking boot)
+ServiceBinary = %13%\V100BridgeRequirements.sys
+AddReg        = V100_Service_Parameters
+
+[V100_Service_Parameters]
+; Validated Stage D2c 6-bridge 128 GiB defaults (unchanged from 0.1.5.3)
+HKR, Parameters, Mode,               0x00010001, 1
+HKR, Parameters, TargetRoleMask,     0x00010001, 0x0000003E
+HKR, Parameters, AllowIrpPathMask,   0x00010001, 0x00000002
+HKR, Parameters, ExpectedType,       0x00010001, 7
+HKR, Parameters, RequiredFlagsMask,  0x00010001, 0x0044
+HKR, Parameters, RequiredFlagsValue, 0x00010001, 0x0044
+HKR, Parameters, ExpectedOrigLength, 0x000B0001, 0x00,0x00,0x00,0x04,0x10,0x00,0x00,0x00
+HKR, Parameters, TargetLength,       0x000B0001, 0x00,0x00,0x00,0x00,0x20,0x00,0x00,0x00
+HKR, Parameters, MinTargetAlignment, 0x000B0001, 0x00,0x00,0x00,0x00,0x08,0x00,0x00,0x00
+HKR, Parameters, ExperimentId,       0x00000000, "trackD-0154-bridge-only-inf"
+
+[Strings]
+ProviderName     = "V100 Dual-GPU Research"
+ManufacturerName = "V100 Dual-GPU Research"
+DiskName         = "V100BridgeRequirements Installation Disk"
+DeviceDesc       = "V100 TB3 Root Port Bridge Requirements Filter Extension"
+ServiceDesc      = "V100 Bridge Resource Requirements PnP Filter"

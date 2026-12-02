@@ -1,0 +1,1230 @@
+--- a/drivers/pci/setup-bus.c
++++ b/drivers/pci/setup-bus.c
+@@ -24,6 +24,8 @@
+ #include <linux/slab.h>
+ #include <linux/acpi.h>
+ #include <linux/dmi.h>
++#include <linux/kobject.h>
++#include <linux/sysfs.h>
+ #include <linux/sizes.h>
+ #include "pci.h"
+ 
+@@ -56,65 +58,178 @@
+ }
+ 
+ /*
+- * Opt-in boot-time 64-bit prefetchable window reservation for the verified
+- * iMac18,3 host-side Thunderbolt branch (0000:00:1c.4 -> 0000:05:00.0 ->
+- * 0000:06:01.0). Enable with v100_tb_pref128=1.
++ * Opt-in boot-time 64-bit prefetchable and 32-bit non-prefetchable window
++ * reservation for the verified iMac18,3 host-side Thunderbolt branch
++ * (0000:00:1c.4 -> 0000:05:00.0 -> {0000:06:01.0, 0000:06:04.0}).
++ *
++ * Modes (v100_tb_mode=off|pref128|either):
++ *   - off     : stock kernel sizing and distribution
++ *   - pref128 : single-port 128 GiB @ 32 GiB PREF on 0000:06:01.0
++ *               (legacy default when v100_tb_pref128=1 and v100_tb_mode is unset)
++ *   - either  : dual-port 96 GiB @ 32 GiB PREF + 48 MiB @ 16 MiB MEM on both
++ *               0000:06:01.0 and 0000:06:04.0, defaulting distribution to demand
+  */
+ #define V100_TB_PREF128_MIN_SIZE	(128ULL * SZ_1G)
+ #define V100_TB_PREF128_MIN_ALIGN	(32ULL * SZ_1G)
+ 
++#define V100_TB_EITHER_PREF_MIN_SIZE	(96ULL * SZ_1G)
++#define V100_TB_EITHER_PREF_MIN_ALIGN	(32ULL * SZ_1G)
++#define V100_TB_EITHER_ROOT_MIN_PREF	(208ULL * SZ_1G)
++#define V100_TB_EITHER_MEM_MIN_SIZE	(48ULL * SZ_1M)
++#define V100_TB_EITHER_MEM_MIN_ALIGN	(16ULL * SZ_1M)
++#define V100_TB_MIN_SUB_BUSES		6
++
+ #define V100_TB_RP_DEVFN		PCI_DEVFN(0x1c, 4)
+ #define V100_TB_UP_DEVFN		PCI_DEVFN(0x00, 0)
+-#define V100_TB_HP_DEVFN		PCI_DEVFN(0x01, 0)
++#define V100_TB_HP1_DEVFN		PCI_DEVFN(0x01, 0)
++#define V100_TB_HP2_DEVFN		PCI_DEVFN(0x04, 0)
+ 
+ #define V100_TB_RP_DEVICE_ID		0xa114
+ #define V100_TB_UP_DEVICE_ID		0x1578
+ #define V100_TB_HP_DEVICE_ID		0x15d3
+ 
+-static bool v100_tb_pref128;
+-static bool v100_tb_pref128_checked;
+-static bool v100_tb_pref128_active;
++enum v100_tb_res_mode {
++	V100_TB_MODE_UNSET = -1,
++	V100_TB_MODE_OFF = 0,
++	V100_TB_MODE_PREF128 = 1,
++	V100_TB_MODE_EITHER = 2,
++};
++
++enum v100_tb_state {
++	V100_TB_STATE_INACTIVE = 0,
++	V100_TB_STATE_REQUESTED,
++	V100_TB_STATE_VALIDATED,
++	V100_TB_STATE_PREPARED,
++	V100_TB_STATE_ASSIGNED,
++	V100_TB_STATE_ACTIVE,
++	V100_TB_STATE_ABORTED_PRE_MUTATION,
++	V100_TB_STATE_FAILED_POST_MUTATION,
++};
++
++enum v100_tb_dist_policy {
++	V100_TB_DIST_UNSET = -1,
++	V100_TB_DIST_STOCK = 0,
++	V100_TB_DIST_DEMAND = 1,
++};
++
++static enum v100_tb_res_mode v100_tb_req_mode = V100_TB_MODE_UNSET;
++static enum v100_tb_res_mode v100_tb_eff_mode = V100_TB_MODE_OFF;
++static enum v100_tb_state v100_tb_curr_state = V100_TB_STATE_INACTIVE;
++static enum v100_tb_dist_policy v100_tb_req_dist = V100_TB_DIST_UNSET;
++static enum v100_tb_dist_policy v100_tb_dist_mode = V100_TB_DIST_STOCK;
++
++static int v100_tb_legacy_pref128 = -1;
++static bool v100_tb_checked;
++static char v100_tb_reason[128] = "not_evaluated";
++
+ static struct pci_dev *v100_tb_rp_bridge;
+ static struct pci_dev *v100_tb_up_bridge;
+-static struct pci_dev *v100_tb_hp_bridge;
++static struct pci_dev *v100_tb_hp_bridges[2];
++static bool v100_tb_hp_port_ready[2];
++static unsigned int v100_tb_hp_count;
++
++static const char *v100_tb_mode_name(enum v100_tb_res_mode m)
++{
++	switch (m) {
++	case V100_TB_MODE_PREF128:
++		return "pref128";
++	case V100_TB_MODE_EITHER:
++		return "either";
++	case V100_TB_MODE_OFF:
++	default:
++		return "off";
++	}
++}
++
++static const char *v100_tb_state_name(enum v100_tb_state st)
++{
++	switch (st) {
++	case V100_TB_STATE_INACTIVE:
++		return "inactive";
++	case V100_TB_STATE_REQUESTED:
++		return "requested";
++	case V100_TB_STATE_VALIDATED:
++		return "validated";
++	case V100_TB_STATE_PREPARED:
++		return "prepared";
++	case V100_TB_STATE_ASSIGNED:
++		return "assigned";
++	case V100_TB_STATE_ACTIVE:
++		return "active";
++	case V100_TB_STATE_ABORTED_PRE_MUTATION:
++		return "aborted_pre_mutation";
++	case V100_TB_STATE_FAILED_POST_MUTATION:
++		return "failed_post_mutation";
++	default:
++		return "unknown";
++	}
++}
++
++static const char *v100_tb_dist_policy_name(void)
++{
++	return v100_tb_dist_mode == V100_TB_DIST_DEMAND ? "demand" : "stock";
++}
++
++static int __init v100_tb_mode_setup(char *str)
++{
++	const char *val;
++
++	if (!str || !*str || *str != '=') {
++		v100_tb_req_mode = V100_TB_MODE_OFF;
++		strscpy(v100_tb_reason, "malformed_v100_tb_mode",
++			sizeof(v100_tb_reason));
++		pr_warn("PCI: v100_tb_mode: missing value, forcing off\n");
++		return 1;
++	}
++	val = str + 1;
++	if (!strcmp(val, "off")) {
++		v100_tb_req_mode = V100_TB_MODE_OFF;
++		return 1;
++	}
++	if (!strcmp(val, "pref128")) {
++		v100_tb_req_mode = V100_TB_MODE_PREF128;
++		return 1;
++	}
++	if (!strcmp(val, "either")) {
++		v100_tb_req_mode = V100_TB_MODE_EITHER;
++		return 1;
++	}
++
++	v100_tb_req_mode = V100_TB_MODE_OFF;
++	strscpy(v100_tb_reason, "invalid_v100_tb_mode",
++		sizeof(v100_tb_reason));
++	pr_warn("PCI: v100_tb_mode: invalid value '%s', forcing off\n", val);
++	return 1;
++}
++__setup("v100_tb_mode", v100_tb_mode_setup);
+ 
+ static int __init v100_tb_pref128_setup(char *str)
+ {
++	bool parsed = false;
++
+ 	if (!str || !*str) {
+-		v100_tb_pref128 = true;
++		v100_tb_legacy_pref128 = 1;
+ 		return 1;
+ 	}
+ 	if (*str != '=')
+ 		return 0;
+-	return kstrtobool(str + 1, &v100_tb_pref128) == 0;
++	if (kstrtobool(str + 1, &parsed) == 0) {
++		v100_tb_legacy_pref128 = parsed ? 1 : 0;
++		return 1;
++	}
++	v100_tb_legacy_pref128 = 0;
++	pr_warn("PCI: v100_tb_pref128: invalid value '%s', ignoring\n",
++		str + 1);
++	return 1;
+ }
+ __setup("v100_tb_pref128", v100_tb_pref128_setup);
+ 
+-static bool v100_tb_is_target_hp_bus(const struct pci_bus *bus)
+-{
+-	return v100_tb_pref128_active && bus && bus->self &&
+-	       bus->self == v100_tb_hp_bridge;
+-}
+-
+-/*
+- * Opt-in demand-only distribution selector for the validated iMac18,3
+- * Thunderbolt branch (default: stock). Demand mode requires active
+- * v100_tb_pref128 reservation and skips surplus bridge distribution at the
+- * validated hotplug branch while leaving sizing and assignment intact.
+- */
+-enum v100_tb_dist_policy {
+-	V100_TB_DIST_STOCK = 0,
+-	V100_TB_DIST_DEMAND = 1,
+-};
+-
+-static enum v100_tb_dist_policy v100_tb_dist_mode = V100_TB_DIST_STOCK;
+-
+ static int __init v100_tb_distribution_setup(char *str)
+ {
+ 	const char *val;
+ 
+ 	if (!str || !*str) {
+-		v100_tb_dist_mode = V100_TB_DIST_STOCK;
++		v100_tb_req_dist = V100_TB_DIST_STOCK;
+ 		pr_warn("PCI: v100_tb_distribution: missing value, using stock\n");
+ 		return 1;
+ 	}
+@@ -123,41 +238,84 @@
+ 
+ 	val = str + 1;
+ 	if (!strcmp(val, "stock")) {
+-		v100_tb_dist_mode = V100_TB_DIST_STOCK;
++		v100_tb_req_dist = V100_TB_DIST_STOCK;
+ 		return 1;
+ 	}
+ 	if (!strcmp(val, "demand")) {
+-		v100_tb_dist_mode = V100_TB_DIST_DEMAND;
++		v100_tb_req_dist = V100_TB_DIST_DEMAND;
+ 		return 1;
+ 	}
+ 
+-	v100_tb_dist_mode = V100_TB_DIST_STOCK;
++	v100_tb_req_dist = V100_TB_DIST_STOCK;
+ 	pr_warn("PCI: v100_tb_distribution: invalid policy '%s', using stock\n",
+ 		val);
+ 	return 1;
+ }
+ __setup("v100_tb_distribution", v100_tb_distribution_setup);
+ 
+-static const char *v100_tb_dist_policy_name(void)
++static void v100_tb_resolve_parameters(void)
+ {
+-	return v100_tb_dist_mode == V100_TB_DIST_DEMAND ? "demand" : "stock";
++	if (v100_tb_req_mode != V100_TB_MODE_UNSET) {
++		v100_tb_eff_mode = v100_tb_req_mode;
++	} else if (v100_tb_legacy_pref128 == 1) {
++		v100_tb_eff_mode = V100_TB_MODE_PREF128;
++	} else {
++		v100_tb_eff_mode = V100_TB_MODE_OFF;
++	}
++
++	if (v100_tb_eff_mode == V100_TB_MODE_OFF) {
++		v100_tb_dist_mode = V100_TB_DIST_STOCK;
++	} else if (v100_tb_eff_mode == V100_TB_MODE_EITHER) {
++		v100_tb_dist_mode = (v100_tb_req_dist == V100_TB_DIST_STOCK) ?
++				    V100_TB_DIST_STOCK : V100_TB_DIST_DEMAND;
++	} else {
++		v100_tb_dist_mode = (v100_tb_req_dist == V100_TB_DIST_DEMAND) ?
++				    V100_TB_DIST_DEMAND : V100_TB_DIST_STOCK;
++	}
++}
++
++static bool v100_tb_in_sizing_phase(void)
++{
++	return v100_tb_curr_state == V100_TB_STATE_PREPARED ||
++	       v100_tb_curr_state == V100_TB_STATE_ASSIGNED ||
++	       v100_tb_curr_state == V100_TB_STATE_ACTIVE;
++}
++
++static bool v100_tb_is_target_hp_bus(const struct pci_bus *bus)
++{
++	unsigned int i;
++
++	if (!v100_tb_in_sizing_phase() || !bus || !bus->self)
++		return false;
++
++	for (i = 0; i < v100_tb_hp_count; i++) {
++		if (v100_tb_hp_bridges[i] && bus->self == v100_tb_hp_bridges[i])
++			return true;
++	}
++	return false;
++}
++
++static bool v100_tb_is_either_hp_bus(const struct pci_bus *bus)
++{
++	return v100_tb_eff_mode == V100_TB_MODE_EITHER &&
++	       v100_tb_is_target_hp_bus(bus);
+ }
+ 
+ static bool v100_tb_is_demand_branch(const struct pci_dev *bridge)
+ {
+ 	const struct pci_dev *cur;
++	unsigned int i;
+ 	int depth;
+ 
+-	if (v100_tb_dist_mode != V100_TB_DIST_DEMAND || !v100_tb_pref128_active)
++	if (v100_tb_dist_mode != V100_TB_DIST_DEMAND ||
++	    v100_tb_curr_state != V100_TB_STATE_ACTIVE)
+ 		return false;
+ 
+ 	if (!bridge || !v100_tb_rp_bridge || !v100_tb_up_bridge ||
+-	    !v100_tb_hp_bridge)
++	    !v100_tb_hp_count)
+ 		return false;
+ 
+-	if (!v100_tb_hp_bridge->bus ||
+-	    v100_tb_hp_bridge->bus->self != v100_tb_up_bridge ||
+-	    !v100_tb_up_bridge->bus ||
++	if (!v100_tb_up_bridge->bus ||
+ 	    v100_tb_up_bridge->bus->self != v100_tb_rp_bridge ||
+ 	    !v100_tb_rp_bridge->bus ||
+ 	    !pci_is_root_bus(v100_tb_rp_bridge->bus))
+@@ -165,8 +323,16 @@
+ 
+ 	for (cur = bridge, depth = 0; cur && depth < 64;
+ 	     cur = cur->bus ? cur->bus->self : NULL, depth++) {
+-		if (cur == v100_tb_hp_bridge)
+-			return true;
++		for (i = 0; i < v100_tb_hp_count; i++) {
++			const struct pci_dev *hp = v100_tb_hp_bridges[i];
++
++			if (!hp || !v100_tb_hp_port_ready[i])
++				continue;
++			if (!hp->bus || hp->bus->self != v100_tb_up_bridge)
++				continue;
++			if (cur == hp)
++				return true;
++		}
+ 	}
+ 
+ 	return false;
+@@ -1135,9 +1301,17 @@
+ 		align = PCI_P2P_DEFAULT_MEM_ALIGN;
+ 		if ((type & (IORESOURCE_PREFETCH | IORESOURCE_MEM_64)) ==
+ 		    (IORESOURCE_PREFETCH | IORESOURCE_MEM_64) &&
+-		    v100_tb_is_target_hp_bus(bus))
++		    v100_tb_is_target_hp_bus(bus)) {
++			resource_size_t req_align =
++				(v100_tb_eff_mode == V100_TB_MODE_EITHER) ?
++				V100_TB_EITHER_PREF_MIN_ALIGN :
++				V100_TB_PREF128_MIN_ALIGN;
++			align = max_t(resource_size_t, align, req_align);
++		} else if (!(type & IORESOURCE_PREFETCH) &&
++			   v100_tb_is_either_hp_bus(bus)) {
+ 			align = max_t(resource_size_t, align,
+-				      V100_TB_PREF128_MIN_ALIGN);
++				      V100_TB_EITHER_MEM_MIN_ALIGN);
++		}
+ 	} else if (type & IORESOURCE_IO) {
+ 		/*
+ 		 * Per spec, I/O windows are 4K-aligned, but some bridges have
+@@ -1589,9 +1763,13 @@
+ 
+ 			prefmask |= IORESOURCE_MEM_64;
+ 			if (v100_tb_is_target_hp_bus(bus)) {
++				resource_size_t target_pref =
++					(v100_tb_eff_mode == V100_TB_MODE_EITHER) ?
++					V100_TB_EITHER_PREF_MIN_SIZE :
++					V100_TB_PREF128_MIN_SIZE;
+ 				pref_min_size = max_t(resource_size_t,
+ 						      additional_mmio_pref_size,
+-						      V100_TB_PREF128_MIN_SIZE);
++						      target_pref);
+ 				pref_add_size = 0;
+ 				additional_mmio_pref_size = 0;
+ 			} else {
+@@ -1653,9 +1831,24 @@
+ 		 * that used here. Specifically, we cannot put a 32-bit
+ 		 * prefetchable resource in a 64-bit prefetchable window.
+ 		 */
+-		pbus_size_mem(bus, mask, IORESOURCE_MEM, type2, type3,
+-			      realloc_head ? 0 : additional_mmio_size,
+-			      additional_mmio_size, realloc_head);
++		{
++			resource_size_t mem_min_size;
++			resource_size_t mem_add_size;
++
++			if (v100_tb_is_either_hp_bus(bus)) {
++				mem_min_size = max_t(resource_size_t,
++						     additional_mmio_size,
++						     V100_TB_EITHER_MEM_MIN_SIZE);
++				mem_add_size = 0;
++				additional_mmio_size = 0;
++			} else {
++				mem_min_size = realloc_head ?
++					       0 : additional_mmio_size;
++				mem_add_size = additional_mmio_size;
++			}
++			pbus_size_mem(bus, mask, IORESOURCE_MEM, type2, type3,
++				      mem_min_size, mem_add_size, realloc_head);
++		}
+ 		break;
+ 	}
+ }
+@@ -1928,11 +2121,14 @@
+ 				    unsigned int devfn,
+ 				    unsigned short vendor,
+ 				    unsigned short device,
+-				    bool require_hotplug)
++				    bool require_hotplug,
++				    bool require_mem_win,
++				    bool allow_unclaimed_empty_flags)
+ {
+-	const struct resource *pref;
++	const struct resource *pref, *mem;
+ 	unsigned long req_flags = IORESOURCE_MEM | IORESOURCE_PREFETCH |
+ 				  IORESOURCE_MEM_64;
++	bool sub_empty;
+ 
+ 	if (!dev || !dev->bus || !dev->subordinate)
+ 		return false;
+@@ -1946,38 +2142,112 @@
+ 		return false;
+ 	if (require_hotplug && !dev->is_hotplug_bridge)
+ 		return false;
+-	if (!dev->pref_window || !dev->pref_64_window)
++	if (!dev->pref_window || !dev->pref_64_window) {
++		pci_info(dev,
++			 "V100TB: validate reject (no 64-bit pref capability pref_win=%u pref64_win=%u)\n",
++			 dev->pref_window, dev->pref_64_window);
+ 		return false;
++	}
+ 
++	sub_empty = list_empty(&dev->subordinate->devices);
+ 	pref = &dev->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
+-	if ((pref->flags & req_flags) != req_flags)
+-		return false;
++	mem = &dev->resource[PCI_BRIDGE_MEM_WINDOW];
++
++	if ((pref->flags & req_flags) != req_flags) {
++		if (!(allow_unclaimed_empty_flags && pref->flags == 0 &&
++		      !pref->parent && !pref->child && sub_empty)) {
++			pci_info(dev,
++				 "V100TB: validate reject slot=PREF flags=%#lx parent=%u child=%u sub_empty=%u pref_win=%u pref64_win=%u\n",
++				 pref->flags, !!pref->parent, !!pref->child,
++				 sub_empty, dev->pref_window,
++				 dev->pref_64_window);
++			return false;
++		}
++		pci_info(dev,
++			 "V100TB: accepting unclaimed empty PREF window (flags=0, sub_empty=1; pci_bridge_check_ranges will restore 64-bit PREF flags)\n");
++	}
++
++	if (require_mem_win) {
++		if (!(mem->flags & IORESOURCE_MEM) ||
++		    (mem->flags & IORESOURCE_PREFETCH)) {
++			if (!(allow_unclaimed_empty_flags && mem->flags == 0 &&
++			      !mem->parent && !mem->child && sub_empty)) {
++				pci_info(dev,
++					 "V100TB: validate reject slot=MEM flags=%#lx parent=%u child=%u sub_empty=%u\n",
++					 mem->flags, !!mem->parent,
++					 !!mem->child, sub_empty);
++				return false;
++			}
++			pci_info(dev,
++				 "V100TB: accepting unclaimed empty MEM window (flags=0, sub_empty=1; pci_bridge_check_ranges will restore MEM flags)\n");
++		}
++	}
+ 
+ 	return true;
+ }
+ 
++/*
++ * Verify that root_bus has a 64-bit MMIO root aperture containing an actual
++ * contiguous free interval >= min_size aligned to min_align after accounting
++ * for existing sibling claims (e.g., 0000:00:1f.3 HDA at 0x7fffff0000),
++ * excluding rp_pref itself if it is currently claimed inside that aperture.
++ * Note: in either-port mode, 05:00.0's 208 GiB PREF64 window is allocator-
++ * derived from 2 x 96 GiB @ 32 GiB children; this pre-check verifies the free
++ * gap before any bridge window is released.
++ */
+ static bool v100_tb_has_high_root_aperture(struct pci_bus *root_bus,
++					   const struct resource *rp_pref,
++					   resource_size_t min_size,
++					   resource_size_t min_align,
+ 					   struct resource **high_res)
+ {
+ 	struct resource *r;
+ 
+ 	pci_bus_for_each_resource(root_bus, r) {
++		const struct resource *c;
++		resource_size_t cur_start, hole_end, cand;
++
+ 		if (!r || !(r->flags & IORESOURCE_MEM))
+ 			continue;
+-		if (r->end > 0xffffffffULL &&
+-		    resource_size(r) >= V100_TB_PREF128_MIN_SIZE) {
+-			if (high_res)
+-				*high_res = r;
+-			return true;
++		if (r->end <= 0xffffffffULL || resource_size(r) < min_size)
++			continue;
++
++		cur_start = r->start;
++		for (c = r->child; c; c = c->sibling) {
++			if (c == rp_pref)
++				continue;
++			if (c->start > cur_start) {
++				hole_end = c->start - 1;
++				cand = ALIGN(cur_start, min_align);
++				if (cand >= cur_start && cand <= hole_end &&
++				    (hole_end - cand + 1) >= min_size) {
++					if (high_res)
++						*high_res = r;
++					return true;
++				}
++			}
++			if (c->end + 1 > cur_start)
++				cur_start = c->end + 1;
++		}
++
++		if (r->end >= cur_start) {
++			hole_end = r->end;
++			cand = ALIGN(cur_start, min_align);
++			if (cand >= cur_start && cand <= hole_end &&
++			    (hole_end - cand + 1) >= min_size) {
++				if (high_res)
++					*high_res = r;
++				return true;
++			}
+ 		}
+ 	}
+ 
+ 	return false;
+ }
+ 
+-static bool v100_tb_pref_tree_safe(const struct resource *rp_pref,
+-				   const struct resource *up_pref,
+-				   const struct resource *hp_pref)
++static bool v100_tb_pref_tree_safe_single(const struct resource *rp_pref,
++					  const struct resource *up_pref,
++					  const struct resource *hp_pref)
+ {
+ 	if (!rp_pref->parent || !up_pref->parent || !hp_pref->parent)
+ 		return false;
+@@ -1992,153 +2262,588 @@
+ 	return true;
+ }
+ 
+-static void v100_tb_pref128_prepare_root_bus(struct pci_bus *bus)
++/*
++ * Verify that rp_pref -> up_pref has no unexpected siblings, and every child
++ * of up_pref is either one of our empty hotplug port PREF windows or a
++ * currently-unpopulated sibling PREF window. In either-port mode, if 06:02.0
++ * has no boot-assigned PREF window, up_pref's children are a subset of
++ * {hp1_pref, hp2_pref}.
++ */
++static bool v100_tb_pref_tree_safe_either(const struct resource *rp_pref,
++					  const struct resource *up_pref,
++					  const struct resource *hp1_pref,
++					  const struct resource *hp2_pref)
++{
++	const struct resource *c;
++
++	if (!rp_pref->parent || !up_pref->parent)
++		return false;
++	if (up_pref->parent != rp_pref || rp_pref->child != up_pref ||
++	    up_pref->sibling)
++		return false;
++	if (hp1_pref->child || hp2_pref->child)
++		return false;
++	if (hp1_pref->parent && hp1_pref->parent != up_pref)
++		return false;
++	if (hp2_pref->parent && hp2_pref->parent != up_pref)
++		return false;
++
++	for (c = up_pref->child; c; c = c->sibling) {
++		if (c != hp1_pref && c != hp2_pref)
++			return false;
++	}
++	return true;
++}
++
++/*
++ * Non-destructive dry-run interval check inside up_mem (0000:05:00.0 MEM)
++ * before any bridge window is released. Confirms that up_mem is assigned under
++ * rp_mem, hp1_mem and hp2_mem have no child resources, and two non-overlapping
++ * V100_TB_EITHER_MEM_MIN_SIZE (48 MiB) intervals aligned to
++ * V100_TB_EITHER_MEM_MIN_ALIGN (16 MiB) fit inside up_mem around all other
++ * existing children (0000:06:00.0 NHI and 0000:06:02.0 xHCI), which remain
++ * claimed and untouched.
++ */
++static bool v100_tb_can_fit_two_hp_mem_in_up(const struct resource *rp_mem,
++					     const struct resource *up_mem,
++					     const struct resource *hp1_mem,
++					     const struct resource *hp2_mem,
++					     resource_size_t req_size,
++					     resource_size_t req_align)
++{
++	const struct resource *c;
++	resource_size_t cur_start, hole_end, cand1, cand2;
++	unsigned int placed = 0;
++
++	if (!rp_mem->parent || !up_mem->parent || up_mem->parent != rp_mem)
++		return false;
++	if (hp1_mem->child || hp2_mem->child)
++		return false;
++	if (hp1_mem->parent && hp1_mem->parent != up_mem)
++		return false;
++	if (hp2_mem->parent && hp2_mem->parent != up_mem)
++		return false;
++
++	cur_start = up_mem->start;
++	for (c = up_mem->child; c; c = c->sibling) {
++		if (c == hp1_mem || c == hp2_mem)
++			continue;
++		if (c->start > cur_start) {
++			hole_end = c->start - 1;
++			cand1 = ALIGN(cur_start, req_align);
++			while (placed < 2 && cand1 >= cur_start &&
++			       cand1 <= hole_end &&
++			       (hole_end - cand1 + 1) >= req_size) {
++				placed++;
++				cand2 = cand1 + req_size;
++				cand1 = ALIGN(cand2, req_align);
++			}
++		}
++		if (c->end + 1 > cur_start)
++			cur_start = c->end + 1;
++	}
++
++	if (up_mem->end >= cur_start) {
++		hole_end = up_mem->end;
++		cand1 = ALIGN(cur_start, req_align);
++		while (placed < 2 && cand1 >= cur_start &&
++		       cand1 <= hole_end &&
++		       (hole_end - cand1 + 1) >= req_size) {
++			placed++;
++			cand2 = cand1 + req_size;
++			cand1 = ALIGN(cand2, req_align);
++		}
++	}
++
++	return placed >= 2;
++}
++
++static void v100_tb_abort_pre_mutation(struct device *log_dev,
++				       const char *reason_code,
++				       const char *detail)
++{
++	v100_tb_curr_state = V100_TB_STATE_ABORTED_PRE_MUTATION;
++	strscpy(v100_tb_reason, reason_code, sizeof(v100_tb_reason));
++	dev_info(log_dev,
++		 "V100TB: state=%s mode=%s reason=%s (%s)\n",
++		 v100_tb_state_name(v100_tb_curr_state),
++		 v100_tb_mode_name(v100_tb_eff_mode),
++		 v100_tb_reason, detail);
++}
++
++/*
++ * Release a bridge window (if currently linked under a parent) and reset its
++ * coordinates ONLY after confirming it is detached and childless. Prevents
++ * corrupting a live iomem_resource tree if release ever fails.
++ */
++static bool v100_tb_release_and_reset_win(struct pci_dev *bridge,
++					  unsigned long type,
++					  struct resource *res)
++{
++	if (res->parent)
++		pci_bridge_release_resources(bridge->subordinate, type);
++	if (res->parent || res->child)
++		return false;
++
++	res->start = 0;
++	res->end = 0;
++	return true;
++}
++
++static void v100_tb_prepare_root_bus(struct pci_bus *bus)
+ {
+ 	unsigned long pref_type = IORESOURCE_MEM | IORESOURCE_PREFETCH |
+ 				  IORESOURCE_MEM_64;
+-	struct resource *rp_pref, *up_pref, *hp_pref, *high_win = NULL;
+-	struct pci_dev *rp, *up, *hp;
++	unsigned long mem_type = IORESOURCE_MEM;
++	struct resource *rp_pref, *up_pref, *hp1_pref, *hp2_pref = NULL;
++	struct resource *rp_mem, *up_mem, *hp1_mem, *hp2_mem = NULL;
++	struct resource *high_win = NULL;
++	struct pci_dev *rp, *up, *hp1, *hp2 = NULL;
++	resource_size_t req_root_pref, req_root_align;
++	bool released_ok;
+ 
+-	if (!v100_tb_pref128) {
+-		if (v100_tb_dist_mode == V100_TB_DIST_DEMAND &&
+-		    !v100_tb_pref128_checked &&
+-		    pci_is_root_bus(bus) && pci_domain_nr(bus) == 0 &&
+-		    bus->number == 0) {
+-			v100_tb_pref128_checked = true;
++	if (!pci_is_root_bus(bus) || pci_domain_nr(bus) != 0 ||
++	    bus->number != 0)
++		return;
++	if (v100_tb_checked)
++		return;
++	v100_tb_checked = true;
++
++	v100_tb_resolve_parameters();
++
++	if (v100_tb_eff_mode == V100_TB_MODE_OFF) {
++		v100_tb_curr_state = V100_TB_STATE_INACTIVE;
++		if (!strcmp(v100_tb_reason, "not_evaluated"))
++			strscpy(v100_tb_reason, "mode_off",
++				sizeof(v100_tb_reason));
++		if (v100_tb_req_dist == V100_TB_DIST_DEMAND) {
+ 			dev_info(&bus->dev,
+-				 "V100DIST: policy=%s inactive (requires v100_tb_pref128=1); using stock distribution\n",
+-				 v100_tb_dist_policy_name());
++				 "V100DIST: policy=demand inactive (requires v100_tb_mode=pref128|either or v100_tb_pref128=1); using stock distribution\n");
+ 		}
+ 		return;
+ 	}
+-	if (v100_tb_pref128_checked)
+-		return;
+-	if (!pci_is_root_bus(bus) || pci_domain_nr(bus) != 0 ||
+-	    bus->number != 0)
+-		return;
+ 
+-	v100_tb_pref128_checked = true;
++	v100_tb_curr_state = V100_TB_STATE_REQUESTED;
++	strscpy(v100_tb_reason, "requested", sizeof(v100_tb_reason));
+ 	dev_info(&bus->dev,
+-		 "V100DIST: selected policy=%s\n", v100_tb_dist_policy_name());
++		 "V100TB: requested mode=%s dist=%s\n",
++		 v100_tb_mode_name(v100_tb_eff_mode),
++		 v100_tb_dist_policy_name());
+ 
+ 	if (!dmi_match(DMI_SYS_VENDOR, "Apple Inc.") ||
+ 	    !dmi_match(DMI_PRODUCT_NAME, "iMac18,3") ||
+ 	    !dmi_match(DMI_BOARD_NAME, "Mac-BE088AF8C5EB4FA2")) {
+-		dev_info(&bus->dev,
+-			 "V100PREF128: skipped (machine DMI mismatch)\n");
++		v100_tb_abort_pre_mutation(&bus->dev, "dmi_mismatch",
++					   "machine DMI mismatch");
+ 		return;
+ 	}
+ 
+ 	rp = v100_tb_find_child_bridge(bus, V100_TB_RP_DEVFN);
+ 	if (!v100_tb_validate_bridge(rp, 0x00, V100_TB_RP_DEVFN,
+ 				     PCI_VENDOR_ID_INTEL,
+-				     V100_TB_RP_DEVICE_ID, false) ||
++				     V100_TB_RP_DEVICE_ID, false,
++				     v100_tb_eff_mode == V100_TB_MODE_EITHER,
++				     false) ||
+ 	    rp->bus != bus) {
+-		dev_info(&bus->dev,
+-			 "V100PREF128: skipped (root port 0000:00:1c.4 validation failed)\n");
++		v100_tb_abort_pre_mutation(&bus->dev, "rp_invalid",
++					   "root port 0000:00:1c.4 validation failed");
+ 		return;
+ 	}
+ 
+ 	up = v100_tb_find_child_bridge(rp->subordinate, V100_TB_UP_DEVFN);
+ 	if (!v100_tb_validate_bridge(up, 0x05, V100_TB_UP_DEVFN,
+ 				     PCI_VENDOR_ID_INTEL,
+-				     V100_TB_UP_DEVICE_ID, false) ||
++				     V100_TB_UP_DEVICE_ID, false,
++				     v100_tb_eff_mode == V100_TB_MODE_EITHER,
++				     false) ||
+ 	    up->bus != rp->subordinate) {
+-		pci_info(rp,
+-			 "V100PREF128: skipped (upstream port 0000:05:00.0 validation failed)\n");
++		v100_tb_abort_pre_mutation(&rp->dev, "up_invalid",
++					   "upstream port 0000:05:00.0 validation failed");
+ 		return;
+ 	}
+ 
+-	hp = v100_tb_find_child_bridge(up->subordinate, V100_TB_HP_DEVFN);
+-	if (!v100_tb_validate_bridge(hp, 0x06, V100_TB_HP_DEVFN,
++	hp1 = v100_tb_find_child_bridge(up->subordinate, V100_TB_HP1_DEVFN);
++	if (!v100_tb_validate_bridge(hp1, 0x06, V100_TB_HP1_DEVFN,
+ 				     PCI_VENDOR_ID_INTEL,
+-				     V100_TB_HP_DEVICE_ID, true) ||
+-	    hp->bus != up->subordinate) {
+-		pci_info(up,
+-			 "V100PREF128: skipped (hotplug port 0000:06:01.0 validation failed)\n");
++				     V100_TB_HP_DEVICE_ID, true,
++				     v100_tb_eff_mode == V100_TB_MODE_EITHER,
++				     v100_tb_eff_mode == V100_TB_MODE_EITHER) ||
++	    hp1->bus != up->subordinate) {
++		v100_tb_abort_pre_mutation(&up->dev, "hp1_invalid",
++					   "hotplug port 0000:06:01.0 validation failed");
++		return;
++	}
++	if (!list_empty(&hp1->subordinate->devices)) {
++		v100_tb_abort_pre_mutation(&hp1->dev, "hp1_populated_at_boot",
++					   "0000:06:01.0 subordinate bus already populated at boot");
++		return;
++	}
++	if (resource_size(&hp1->subordinate->busn_res) < V100_TB_MIN_SUB_BUSES) {
++		v100_tb_abort_pre_mutation(&hp1->dev, "hp1_busn_too_small",
++					   "0000:06:01.0 subordinate bus range < 6 buses");
+ 		return;
+ 	}
+ 
+-	if (!list_empty(&hp->subordinate->devices)) {
+-		pci_info(hp,
+-			 "V100PREF128: skipped (subordinate %pR already populated at boot)\n",
+-			 &hp->subordinate->busn_res);
+-		return;
+-	}
+-
+-	if (!v100_tb_has_high_root_aperture(bus, &high_win)) {
+-		pci_info(hp,
+-			 "V100PREF128: skipped (no 64-bit root window >= %#llx)\n",
+-			 (unsigned long long)V100_TB_PREF128_MIN_SIZE);
+-		return;
++	if (v100_tb_eff_mode == V100_TB_MODE_EITHER) {
++		hp2 = v100_tb_find_child_bridge(up->subordinate, V100_TB_HP2_DEVFN);
++		if (!v100_tb_validate_bridge(hp2, 0x06, V100_TB_HP2_DEVFN,
++					     PCI_VENDOR_ID_INTEL,
++					     V100_TB_HP_DEVICE_ID, true,
++					     true, true) ||
++		    hp2->bus != up->subordinate) {
++			v100_tb_abort_pre_mutation(&up->dev, "hp2_invalid",
++						   "hotplug port 0000:06:04.0 validation failed");
++			return;
++		}
++		if (!list_empty(&hp2->subordinate->devices)) {
++			v100_tb_abort_pre_mutation(&hp2->dev, "hp2_populated_at_boot",
++						   "0000:06:04.0 subordinate bus already populated at boot");
++			return;
++		}
++		if (resource_size(&hp2->subordinate->busn_res) < V100_TB_MIN_SUB_BUSES) {
++			v100_tb_abort_pre_mutation(&hp2->dev, "hp2_busn_too_small",
++						   "0000:06:04.0 subordinate bus range < 6 buses");
++			return;
++		}
+ 	}
+ 
+ 	rp_pref = &rp->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
+ 	up_pref = &up->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
+-	hp_pref = &hp->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
++	hp1_pref = &hp1->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
+ 
+-	if (!v100_tb_pref_tree_safe(rp_pref, up_pref, hp_pref)) {
+-		pci_info(hp,
+-			 "V100PREF128: skipped (unsafe prefetchable resource tree rp=%pR up=%pR hp=%pR)\n",
+-			 rp_pref, up_pref, hp_pref);
++	req_root_pref = (v100_tb_eff_mode == V100_TB_MODE_EITHER) ?
++			V100_TB_EITHER_ROOT_MIN_PREF :
++			V100_TB_PREF128_MIN_SIZE;
++	req_root_align = (v100_tb_eff_mode == V100_TB_MODE_EITHER) ?
++			 V100_TB_EITHER_PREF_MIN_ALIGN :
++			 V100_TB_PREF128_MIN_ALIGN;
++	if (!v100_tb_has_high_root_aperture(bus, rp_pref, req_root_pref,
++					    req_root_align, &high_win)) {
++		v100_tb_abort_pre_mutation(&hp1->dev, "root_pref64_free_gap_too_small",
++					   "64-bit root aperture lacks contiguous aligned free gap around sibling claims");
+ 		return;
+ 	}
+ 
+-	pci_info(hp,
+-		 "V100PREF128: validated iMac18,3 path %s -> %s -> %s in root window %pR\n",
+-		 pci_name(rp), pci_name(up), pci_name(hp), high_win);
+-	pci_info(hp,
+-		 "V100PREF128: releasing boot pref windows rp=%pR up=%pR hp=%pR; requesting min=%#llx align=%#llx\n",
+-		 rp_pref, up_pref, hp_pref,
+-		 (unsigned long long)V100_TB_PREF128_MIN_SIZE,
+-		 (unsigned long long)V100_TB_PREF128_MIN_ALIGN);
++	if (v100_tb_eff_mode == V100_TB_MODE_PREF128) {
++		if (!v100_tb_pref_tree_safe_single(rp_pref, up_pref, hp1_pref)) {
++			v100_tb_abort_pre_mutation(&hp1->dev, "pref_tree_unsafe",
++						   "unsafe single-port prefetchable resource tree");
++			return;
++		}
++	} else {
++		hp2_pref = &hp2->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
++		if (!v100_tb_pref_tree_safe_either(rp_pref, up_pref,
++						   hp1_pref, hp2_pref)) {
++			v100_tb_abort_pre_mutation(&hp1->dev, "pref_tree_unsafe_either",
++						   "unsafe dual-port prefetchable resource tree");
++			return;
++		}
++
++		rp_mem = &rp->resource[PCI_BRIDGE_MEM_WINDOW];
++		up_mem = &up->resource[PCI_BRIDGE_MEM_WINDOW];
++		hp1_mem = &hp1->resource[PCI_BRIDGE_MEM_WINDOW];
++		hp2_mem = &hp2->resource[PCI_BRIDGE_MEM_WINDOW];
++
++		if (!v100_tb_can_fit_two_hp_mem_in_up(rp_mem, up_mem,
++						      hp1_mem, hp2_mem,
++						      V100_TB_EITHER_MEM_MIN_SIZE,
++						      V100_TB_EITHER_MEM_MIN_ALIGN)) {
++			v100_tb_abort_pre_mutation(&up->dev, "up_mem_insufficient_for_either",
++						   "0000:05:00.0 MEM window cannot fit 2 x 48 MiB @ 16 MiB without parent MEM release");
++			return;
++		}
++	}
++
++	v100_tb_curr_state = V100_TB_STATE_VALIDATED;
++	strscpy(v100_tb_reason, "validated", sizeof(v100_tb_reason));
+ 
+ 	/*
+-	 * Release leaf-to-root so each window has no remaining children when
+-	 * detached from the resource tree. Non-prefetchable and I/O windows
+-	 * are left untouched.
++	 * All pre-mutation invariants passed. Now release resources
++	 * leaf-to-root, verifying each window is detached and childless BEFORE
++	 * resetting start=0, end=0 (so calculate_memsize() sees old_size=1 -> 0
++	 * and does not inflate a shrunk window back to firmware's 118 MiB).
++	 * Note: FAILED_POST_MUTATION is a fail-closed diagnostic boot state (it
++	 * disables custom demand-branch activation and does not attempt rollback).
+ 	 */
+-	pci_bridge_release_resources(hp->subordinate, pref_type);
+-	pci_bridge_release_resources(up->subordinate, pref_type);
+-	pci_bridge_release_resources(rp->subordinate, pref_type);
+-
+-	if (hp_pref->parent || up_pref->parent || rp_pref->parent) {
+-		pci_warn(hp,
+-			 "V100PREF128: aborting reservation (bridge window release incomplete rp_parent=%u up_parent=%u hp_parent=%u)\n",
+-			 !!rp_pref->parent, !!up_pref->parent,
+-			 !!hp_pref->parent);
++	released_ok = v100_tb_release_and_reset_win(hp1, pref_type, hp1_pref);
++	if (released_ok && v100_tb_eff_mode == V100_TB_MODE_EITHER) {
++		released_ok = v100_tb_release_and_reset_win(hp2, pref_type,
++							    hp2_pref) &&
++			      v100_tb_release_and_reset_win(hp1, mem_type,
++							    hp1_mem) &&
++			      v100_tb_release_and_reset_win(hp2, mem_type,
++							    hp2_mem);
++	}
++	if (released_ok)
++		released_ok = v100_tb_release_and_reset_win(up, pref_type,
++							    up_pref) &&
++			      v100_tb_release_and_reset_win(rp, pref_type,
++							    rp_pref);
++
++	if (!released_ok) {
++		v100_tb_curr_state = V100_TB_STATE_FAILED_POST_MUTATION;
++		strscpy(v100_tb_reason, "bridge_window_release_incomplete",
++			sizeof(v100_tb_reason));
++		pci_warn(hp1,
++			 "V100TB: state=%s reason=%s\n",
++			 v100_tb_state_name(v100_tb_curr_state),
++			 v100_tb_reason);
+ 		return;
+ 	}
+ 
+ 	v100_tb_rp_bridge = rp;
+ 	v100_tb_up_bridge = up;
+-	v100_tb_hp_bridge = hp;
+-	v100_tb_pref128_active = true;
+-	pci_info(hp,
+-		 "V100DIST: policy=%s active=%u (validated branch %s -> %s -> %s)\n",
++	v100_tb_hp_bridges[0] = hp1;
++	v100_tb_hp_port_ready[0] = false;
++	if (v100_tb_eff_mode == V100_TB_MODE_EITHER) {
++		v100_tb_hp_bridges[1] = hp2;
++		v100_tb_hp_port_ready[1] = false;
++		v100_tb_hp_count = 2;
++	} else {
++		v100_tb_hp_bridges[1] = NULL;
++		v100_tb_hp_port_ready[1] = false;
++		v100_tb_hp_count = 1;
++	}
++
++	v100_tb_curr_state = V100_TB_STATE_PREPARED;
++	strscpy(v100_tb_reason, "prepared_awaiting_assign",
++		sizeof(v100_tb_reason));
++	pci_info(hp1,
++		 "V100TB: state=%s mode=%s dist=%s ports=%u root_high=%pR\n",
++		 v100_tb_state_name(v100_tb_curr_state),
++		 v100_tb_mode_name(v100_tb_eff_mode),
+ 		 v100_tb_dist_policy_name(),
+-		 v100_tb_dist_mode == V100_TB_DIST_DEMAND,
+-		 pci_name(rp), pci_name(up), pci_name(hp));
++		 v100_tb_hp_count, high_win);
++}
++
++static bool v100_tb_verify_port_windows(struct pci_dev *hp,
++					const struct resource *up_mem,
++					const struct resource *up_pref,
++					resource_size_t min_mem,
++					resource_size_t align_mem,
++					resource_size_t min_pref,
++					resource_size_t align_pref)
++{
++	const struct resource *hp_mem = &hp->resource[PCI_BRIDGE_MEM_WINDOW];
++	const struct resource *hp_pref =
++		&hp->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
++
++	if (!hp_mem->parent || hp_mem->parent != up_mem ||
++	    !resource_contains(up_mem, hp_mem))
++		return false;
++	if (resource_size(hp_mem) < min_mem ||
++	    !IS_ALIGNED(hp_mem->start, align_mem))
++		return false;
++
++	if (!hp_pref->parent || hp_pref->parent != up_pref ||
++	    !resource_contains(up_pref, hp_pref))
++		return false;
++	if (resource_size(hp_pref) < min_pref ||
++	    !IS_ALIGNED(hp_pref->start, align_pref))
++		return false;
++
++	return true;
+ }
+ 
+-static void v100_tb_pref128_log_result(struct pci_bus *bus)
++static void v100_tb_verify_and_activate(struct pci_bus *bus)
+ {
+-	struct resource *rp_pref, *up_pref, *hp_pref;
++	struct resource *rp_pref, *up_pref, *rp_mem, *up_mem;
++	resource_size_t min_mem, align_mem, min_pref, align_pref;
++	unsigned int i, ready_ports = 0;
+ 
+-	if (!v100_tb_pref128_active || !pci_is_root_bus(bus) ||
+-	    pci_domain_nr(bus) != 0 || bus->number != 0)
++	if (!pci_is_root_bus(bus) || pci_domain_nr(bus) != 0 ||
++	    bus->number != 0)
++		return;
++	if (v100_tb_curr_state != V100_TB_STATE_PREPARED)
+ 		return;
+ 
++	v100_tb_curr_state = V100_TB_STATE_ASSIGNED;
++
+ 	rp_pref = &v100_tb_rp_bridge->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
+ 	up_pref = &v100_tb_up_bridge->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
+-	hp_pref = &v100_tb_hp_bridge->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
++	rp_mem = &v100_tb_rp_bridge->resource[PCI_BRIDGE_MEM_WINDOW];
++	up_mem = &v100_tb_up_bridge->resource[PCI_BRIDGE_MEM_WINDOW];
++
++	if (!rp_pref->parent || !up_pref->parent || up_pref->parent != rp_pref ||
++	    !resource_contains(rp_pref, up_pref) ||
++	    !rp_mem->parent || !up_mem->parent || up_mem->parent != rp_mem ||
++	    !resource_contains(rp_mem, up_mem)) {
++		v100_tb_curr_state = V100_TB_STATE_FAILED_POST_MUTATION;
++		strscpy(v100_tb_reason, "parent_window_unassigned",
++			sizeof(v100_tb_reason));
++		pci_warn(v100_tb_up_bridge,
++			 "V100TB: state=%s reason=%s rp_pref=%pR up_pref=%pR rp_mem=%pR up_mem=%pR\n",
++			 v100_tb_state_name(v100_tb_curr_state),
++			 v100_tb_reason, rp_pref, up_pref, rp_mem, up_mem);
++		return;
++	}
++
++	if (v100_tb_eff_mode == V100_TB_MODE_EITHER) {
++		min_mem = V100_TB_EITHER_MEM_MIN_SIZE;
++		align_mem = V100_TB_EITHER_MEM_MIN_ALIGN;
++		min_pref = V100_TB_EITHER_PREF_MIN_SIZE;
++		align_pref = V100_TB_EITHER_PREF_MIN_ALIGN;
++	} else {
++		min_mem = 40ULL * SZ_1M;
++		align_mem = SZ_1M;
++		min_pref = V100_TB_PREF128_MIN_SIZE;
++		align_pref = V100_TB_PREF128_MIN_ALIGN;
++	}
++
++	for (i = 0; i < v100_tb_hp_count; i++) {
++		struct pci_dev *hp = v100_tb_hp_bridges[i];
++
++		v100_tb_hp_port_ready[i] =
++			v100_tb_verify_port_windows(hp, up_mem, up_pref,
++						    min_mem, align_mem,
++						    min_pref, align_pref);
++		if (v100_tb_hp_port_ready[i])
++			ready_ports++;
++
++		pci_info(hp,
++			 "V100TB: port[%u] %s ready=%u mem=%pR pref=%pR\n",
++			 i, pci_name(hp), v100_tb_hp_port_ready[i],
++			 &hp->resource[PCI_BRIDGE_MEM_WINDOW],
++			 &hp->resource[PCI_BRIDGE_PREF_MEM_WINDOW]);
++	}
++
++	if (v100_tb_hp_count == 2 && ready_ports == 2) {
++		const struct resource *m0 =
++			&v100_tb_hp_bridges[0]->resource[PCI_BRIDGE_MEM_WINDOW];
++		const struct resource *m1 =
++			&v100_tb_hp_bridges[1]->resource[PCI_BRIDGE_MEM_WINDOW];
++		const struct resource *p0 =
++			&v100_tb_hp_bridges[0]->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
++		const struct resource *p1 =
++			&v100_tb_hp_bridges[1]->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
++
++		if (resource_overlaps(m0, m1) || resource_overlaps(p0, p1)) {
++			v100_tb_hp_port_ready[0] = false;
++			v100_tb_hp_port_ready[1] = false;
++			ready_ports = 0;
++		}
++	}
++
++	if (ready_ports != v100_tb_hp_count) {
++		v100_tb_curr_state = V100_TB_STATE_FAILED_POST_MUTATION;
++		strscpy(v100_tb_reason, "port_window_verification_failed",
++			sizeof(v100_tb_reason));
++		pci_warn(v100_tb_up_bridge,
++			 "V100TB: state=%s reason=%s ready_ports=%u/%u\n",
++			 v100_tb_state_name(v100_tb_curr_state),
++			 v100_tb_reason, ready_ports, v100_tb_hp_count);
++		return;
++	}
+ 
+-	pci_info(v100_tb_hp_bridge,
+-		 "V100PREF128: final pref windows rp=%pR (assigned=%u) up=%pR (assigned=%u) hp=%pR (assigned=%u); inspect /proc/iomem and sysfs resource\n",
+-		 rp_pref, !!rp_pref->parent,
+-		 up_pref, !!up_pref->parent,
+-		 hp_pref, !!hp_pref->parent);
++	v100_tb_curr_state = V100_TB_STATE_ACTIVE;
++	strscpy(v100_tb_reason, "ok", sizeof(v100_tb_reason));
++	pci_info(v100_tb_up_bridge,
++		 "V100TB: state=%s mode=%s dist=%s ready_ports=%u/%u rp_pref=%pR up_pref=%pR up_mem=%pR\n",
++		 v100_tb_state_name(v100_tb_curr_state),
++		 v100_tb_mode_name(v100_tb_eff_mode),
++		 v100_tb_dist_policy_name(),
++		 ready_ports, v100_tb_hp_count, rp_pref, up_pref, up_mem);
++}
++
++static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *attr,
++			   char *buf)
++{
++	const struct resource *up_mem = NULL, *up_pref = NULL;
++	const struct resource *hp1_mem = NULL, *hp1_pref = NULL;
++	const struct resource *hp2_mem = NULL, *hp2_pref = NULL;
++	bool is_active = (v100_tb_curr_state == V100_TB_STATE_ACTIVE);
++	const char *eff_mode_str = is_active ?
++				   v100_tb_mode_name(v100_tb_eff_mode) : "off";
++	const char *eff_dist_str = (is_active &&
++				    v100_tb_dist_mode == V100_TB_DIST_DEMAND) ?
++				   "demand" : "stock";
++	char active_ports[48] = "";
++	size_t pos = 0;
++
++	if (v100_tb_up_bridge) {
++		up_mem = &v100_tb_up_bridge->resource[PCI_BRIDGE_MEM_WINDOW];
++		up_pref = &v100_tb_up_bridge->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
++	}
++	if (v100_tb_hp_bridges[0]) {
++		hp1_mem = &v100_tb_hp_bridges[0]->resource[PCI_BRIDGE_MEM_WINDOW];
++		hp1_pref = &v100_tb_hp_bridges[0]->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
++	}
++	if (v100_tb_hp_bridges[1]) {
++		hp2_mem = &v100_tb_hp_bridges[1]->resource[PCI_BRIDGE_MEM_WINDOW];
++		hp2_pref = &v100_tb_hp_bridges[1]->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
++	}
++
++	if (is_active) {
++		if (v100_tb_hp_port_ready[0] && v100_tb_hp_bridges[0])
++			pos += scnprintf(active_ports + pos,
++					 sizeof(active_ports) - pos, "%s",
++					 pci_name(v100_tb_hp_bridges[0]));
++		if (v100_tb_hp_port_ready[1] && v100_tb_hp_bridges[1])
++			pos += scnprintf(active_ports + pos,
++					 sizeof(active_ports) - pos, "%s%s",
++					 pos ? "," : "",
++					 pci_name(v100_tb_hp_bridges[1]));
++	}
++
++	return sysfs_emit(buf,
++		"state=%s\n"
++		"mode=%s\n"
++		"dist_policy=%s\n"
++		"req_mode=%s\n"
++		"req_dist=%s\n"
++		"active_ports=%s\n"
++		"reason=%s\n"
++		"up_mem=%#llx-%#llx\n"
++		"up_pref=%#llx-%#llx\n"
++		"port_06_01_ready=%u\n"
++		"port_06_01_mem=%#llx-%#llx\n"
++		"port_06_01_pref=%#llx-%#llx\n"
++		"port_06_04_ready=%u\n"
++		"port_06_04_mem=%#llx-%#llx\n"
++		"port_06_04_pref=%#llx-%#llx\n",
++		v100_tb_state_name(v100_tb_curr_state),
++		eff_mode_str,
++		eff_dist_str,
++		v100_tb_mode_name(v100_tb_eff_mode),
++		v100_tb_dist_policy_name(),
++		active_ports,
++		v100_tb_reason,
++		up_mem ? (unsigned long long)up_mem->start : 0ULL,
++		up_mem ? (unsigned long long)up_mem->end : 0ULL,
++		up_pref ? (unsigned long long)up_pref->start : 0ULL,
++		up_pref ? (unsigned long long)up_pref->end : 0ULL,
++		v100_tb_hp_port_ready[0] ? 1U : 0U,
++		hp1_mem ? (unsigned long long)hp1_mem->start : 0ULL,
++		hp1_mem ? (unsigned long long)hp1_mem->end : 0ULL,
++		hp1_pref ? (unsigned long long)hp1_pref->start : 0ULL,
++		hp1_pref ? (unsigned long long)hp1_pref->end : 0ULL,
++		v100_tb_hp_port_ready[1] ? 1U : 0U,
++		hp2_mem ? (unsigned long long)hp2_mem->start : 0ULL,
++		hp2_mem ? (unsigned long long)hp2_mem->end : 0ULL,
++		hp2_pref ? (unsigned long long)hp2_pref->start : 0ULL,
++		hp2_pref ? (unsigned long long)hp2_pref->end : 0ULL);
++}
++
++static struct kobj_attribute v100_tb_status_attr = __ATTR_RO(status);
++static struct kobject *v100_tb_kobj;
++
++static int __init v100_tb_sysfs_init(void)
++{
++	int ret;
++
++	v100_tb_kobj = kobject_create_and_add("v100_tb", kernel_kobj);
++	if (!v100_tb_kobj)
++		return -ENOMEM;
++
++	ret = sysfs_create_file(v100_tb_kobj, &v100_tb_status_attr.attr);
++	if (ret) {
++		kobject_put(v100_tb_kobj);
++		v100_tb_kobj = NULL;
++		return ret;
++	}
++	return 0;
+ }
++late_initcall(v100_tb_sysfs_init);
+ 
+ enum release_type {
+ 	leaf_only,
+@@ -2626,7 +3331,7 @@
+ 			 max_depth, pci_try_num);
+ 	}
+ 
+-	v100_tb_pref128_prepare_root_bus(bus);
++	v100_tb_prepare_root_bus(bus);
+ 
+ again:
+ 	/*
+@@ -2701,7 +3406,7 @@
+ dump:
+ 	/* Dump the resource on buses */
+ 	pci_bus_dump_resources(bus);
+-	v100_tb_pref128_log_result(bus);
++	v100_tb_verify_and_activate(bus);
+ }
+ 
+ void pci_assign_unassigned_resources(void)

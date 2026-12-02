@@ -1,0 +1,284 @@
+--- a/drivers/pci/setup-bus.c	2026-11-14 23:33:09.258258778 +0100
++++ b/drivers/pci/setup-bus.c	2026-11-15 11:13:09.767134123 +0100
+@@ -96,6 +96,220 @@
+ 	       bus->self == v100_tb_hp_bridge;
+ }
+ 
++/*
++ * Opt-in demand-only distribution selector for the validated iMac18,3
++ * Thunderbolt branch (default: stock). Demand mode requires active
++ * v100_tb_pref128 reservation and skips surplus bridge distribution at the
++ * validated hotplug branch while leaving sizing and assignment intact.
++ */
++enum v100_tb_dist_policy {
++	V100_TB_DIST_STOCK = 0,
++	V100_TB_DIST_DEMAND = 1,
++};
++
++static enum v100_tb_dist_policy v100_tb_dist_mode = V100_TB_DIST_STOCK;
++
++static int __init v100_tb_distribution_setup(char *str)
++{
++	const char *val;
++
++	if (!str || !*str) {
++		v100_tb_dist_mode = V100_TB_DIST_STOCK;
++		pr_warn("PCI: v100_tb_distribution: missing value, using stock\n");
++		return 1;
++	}
++	if (*str != '=')
++		return 0;
++
++	val = str + 1;
++	if (!strcmp(val, "stock")) {
++		v100_tb_dist_mode = V100_TB_DIST_STOCK;
++		return 1;
++	}
++	if (!strcmp(val, "demand")) {
++		v100_tb_dist_mode = V100_TB_DIST_DEMAND;
++		return 1;
++	}
++
++	v100_tb_dist_mode = V100_TB_DIST_STOCK;
++	pr_warn("PCI: v100_tb_distribution: invalid policy '%s', using stock\n",
++		val);
++	return 1;
++}
++__setup("v100_tb_distribution", v100_tb_distribution_setup);
++
++static const char *v100_tb_dist_policy_name(void)
++{
++	return v100_tb_dist_mode == V100_TB_DIST_DEMAND ? "demand" : "stock";
++}
++
++static bool v100_tb_is_demand_branch(const struct pci_dev *bridge)
++{
++	const struct pci_dev *cur;
++	int depth;
++
++	if (v100_tb_dist_mode != V100_TB_DIST_DEMAND || !v100_tb_pref128_active)
++		return false;
++
++	if (!bridge || !v100_tb_rp_bridge || !v100_tb_up_bridge ||
++	    !v100_tb_hp_bridge)
++		return false;
++
++	if (!v100_tb_hp_bridge->bus ||
++	    v100_tb_hp_bridge->bus->self != v100_tb_up_bridge ||
++	    !v100_tb_up_bridge->bus ||
++	    v100_tb_up_bridge->bus->self != v100_tb_rp_bridge ||
++	    !v100_tb_rp_bridge->bus ||
++	    !pci_is_root_bus(v100_tb_rp_bridge->bus))
++		return false;
++
++	for (cur = bridge, depth = 0; cur && depth < 64;
++	     cur = cur->bus ? cur->bus->self : NULL, depth++) {
++		if (cur == v100_tb_hp_bridge)
++			return true;
++	}
++
++	return false;
++}
++
++static const char *v100_res_state_str(const struct resource *r)
++{
++	if (!(r->flags & (IORESOURCE_IO | IORESOURCE_MEM)))
++		return "disabled";
++	if (r->parent)
++		return "assigned";
++	if (r->flags & IORESOURCE_STARTALIGN)
++		return "sized";
++	return "UNASSIGNED";
++}
++
++struct v100_dist_diag_stats {
++	unsigned int active_bridges;
++	unsigned int disabled_bridges;
++	unsigned int wins_assigned;
++	unsigned int wins_disabled;
++	unsigned int wins_unassigned;
++	unsigned int bars_assigned;
++	unsigned int bars_disabled;
++	unsigned int bars_unassigned;
++};
++
++static void v100_tb_walk_diag(const struct pci_bus *bus, int depth,
++			      bool post_assign,
++			      struct v100_dist_diag_stats *st)
++{
++	const struct pci_dev *dev;
++	int i;
++
++	if (!bus || depth >= 16)
++		return;
++
++	list_for_each_entry(dev, &bus->devices, bus_list) {
++		if (post_assign) {
++			for (i = 0; i <= PCI_STD_RESOURCE_END; i++) {
++				const struct resource *r = &dev->resource[i];
++
++				if (!(r->flags & (IORESOURCE_IO | IORESOURCE_MEM))) {
++					st->bars_disabled++;
++				} else if (r->parent) {
++					st->bars_assigned++;
++					pci_info(dev,
++						 "V100DIST:   BAR%d assigned %pR\n",
++						 i, r);
++				} else {
++					st->bars_unassigned++;
++					pci_warn(dev,
++						 "V100DIST:   BAR%d UNASSIGNED %pR\n",
++						 i, r);
++				}
++			}
++		}
++
++		if (!dev->subordinate)
++			continue;
++
++		{
++			const struct resource *io =
++				&dev->resource[PCI_BRIDGE_IO_WINDOW];
++			const struct resource *mem =
++				&dev->resource[PCI_BRIDGE_MEM_WINDOW];
++			const struct resource *pref =
++				&dev->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
++			const struct resource *wins[3] = { io, mem, pref };
++			bool has_demand = false;
++
++			for (i = 0; i < 3; i++) {
++				if (!(wins[i]->flags &
++				      (IORESOURCE_IO | IORESOURCE_MEM))) {
++					st->wins_disabled++;
++				} else {
++					has_demand = true;
++					if (wins[i]->parent)
++						st->wins_assigned++;
++					else
++						st->wins_unassigned++;
++				}
++			}
++
++			if (has_demand) {
++				st->active_bridges++;
++				pci_info(dev,
++					 "V100DIST:   bridge %s sub=%pR io=%s(%pR) mem=%s(%pR) pref=%s(%pR)\n",
++					 post_assign ? "final" : "sized",
++					 &dev->subordinate->busn_res,
++					 v100_res_state_str(io), io,
++					 v100_res_state_str(mem), mem,
++					 v100_res_state_str(pref), pref);
++			} else {
++				st->disabled_bridges++;
++			}
++		}
++
++		v100_tb_walk_diag(dev->subordinate, depth + 1, post_assign, st);
++	}
++}
++
++static void v100_tb_log_distribution_bypass(const struct pci_dev *bridge)
++{
++	struct v100_dist_diag_stats st = { };
++	const struct resource *io = &bridge->resource[PCI_BRIDGE_IO_WINDOW];
++	const struct resource *mem = &bridge->resource[PCI_BRIDGE_MEM_WINDOW];
++	const struct resource *pref =
++		&bridge->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
++
++	pci_info(bridge,
++		 "V100DIST: bypassing surplus distribution (policy=%s parent io=%s(%pR) mem=%s(%pR) pref=%s(%pR))\n",
++		 v100_tb_dist_policy_name(),
++		 v100_res_state_str(io), io,
++		 v100_res_state_str(mem), mem,
++		 v100_res_state_str(pref), pref);
++
++	v100_tb_walk_diag(bridge->subordinate, 0, false, &st);
++	pci_info(bridge,
++		 "V100DIST: sized summary active_bridges=%u disabled_bridges=%u\n",
++		 st.active_bridges, st.disabled_bridges);
++}
++
++static void v100_tb_log_bridge_assignment_result(const struct pci_dev *bridge,
++						 int tried_times)
++{
++	struct v100_dist_diag_stats st = { };
++	bool ok;
++
++	if (!v100_tb_is_demand_branch(bridge))
++		return;
++
++	v100_tb_walk_diag(bridge->subordinate, 0, true, &st);
++	ok = !st.wins_unassigned && !st.bars_unassigned;
++
++	pci_info(bridge,
++		 "V100DIST: final tries=%d wins(assigned=%u disabled=%u unassigned=%u) bars(assigned=%u disabled=%u unassigned=%u) status=%s\n",
++		 tried_times,
++		 st.wins_assigned, st.wins_disabled, st.wins_unassigned,
++		 st.bars_assigned, st.bars_disabled, st.bars_unassigned,
++		 ok ? "OK" : "INCOMPLETE");
++}
++
+ unsigned int pci_flags;
+ EXPORT_SYMBOL_GPL(pci_flags);
+ 
+@@ -1785,13 +1999,27 @@
+ 	struct resource *rp_pref, *up_pref, *hp_pref, *high_win = NULL;
+ 	struct pci_dev *rp, *up, *hp;
+ 
+-	if (!v100_tb_pref128 || v100_tb_pref128_checked)
++	if (!v100_tb_pref128) {
++		if (v100_tb_dist_mode == V100_TB_DIST_DEMAND &&
++		    !v100_tb_pref128_checked &&
++		    pci_is_root_bus(bus) && pci_domain_nr(bus) == 0 &&
++		    bus->number == 0) {
++			v100_tb_pref128_checked = true;
++			dev_info(&bus->dev,
++				 "V100DIST: policy=%s inactive (requires v100_tb_pref128=1); using stock distribution\n",
++				 v100_tb_dist_policy_name());
++		}
++		return;
++	}
++	if (v100_tb_pref128_checked)
+ 		return;
+ 	if (!pci_is_root_bus(bus) || pci_domain_nr(bus) != 0 ||
+ 	    bus->number != 0)
+ 		return;
+ 
+ 	v100_tb_pref128_checked = true;
++	dev_info(&bus->dev,
++		 "V100DIST: selected policy=%s\n", v100_tb_dist_policy_name());
+ 
+ 	if (!dmi_match(DMI_SYS_VENDOR, "Apple Inc.") ||
+ 	    !dmi_match(DMI_PRODUCT_NAME, "iMac18,3") ||
+@@ -1886,6 +2114,11 @@
+ 	v100_tb_up_bridge = up;
+ 	v100_tb_hp_bridge = hp;
+ 	v100_tb_pref128_active = true;
++	pci_info(hp,
++		 "V100DIST: policy=%s active=%u (validated branch %s -> %s -> %s)\n",
++		 v100_tb_dist_policy_name(),
++		 v100_tb_dist_mode == V100_TB_DIST_DEMAND,
++		 pci_name(rp), pci_name(up), pci_name(hp));
+ }
+ 
+ static void v100_tb_pref128_log_result(struct pci_bus *bus)
+@@ -2301,6 +2534,11 @@
+ 	if (!bridge->is_hotplug_bridge)
+ 		return;
+ 
++	if (v100_tb_is_demand_branch(bridge)) {
++		v100_tb_log_distribution_bypass(bridge);
++		return;
++	}
++
+ 	pci_dbg(bridge, "distributing available resources\n");
+ 
+ 	/* Take the initial extra resources from the hotplug port */
+@@ -2546,6 +2784,7 @@
+ 	goto again;
+ 
+ enable_all:
++	v100_tb_log_bridge_assignment_result(bridge, tried_times);
+ 	retval = pci_reenable_device(bridge);
+ 	if (retval)
+ 		pci_err(bridge, "Error reenabling bridge (%d)\n", retval);

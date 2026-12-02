@@ -1,0 +1,31 @@
+MIT License
+
+Copyright (c) 2026 ON-works
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+Component Provenance & Dual-License Note:
+- All original scripts, documentation, userspace harnesses, the Windows
+  V100BridgeRequirements WDM filter driver source, and the app-local DXGI
+  pre-present fence proxy source are licensed under the MIT License above.
+- The Linux kernel patch files under `linux/kernel-patches/*.patch` modify
+  Linux kernel source (`drivers/pci/setup-bus.c`) and are licensed under
+  `GPL-2.0-only` to match the Linux kernel. See `LICENSES/GPL-2.0-only.txt`.

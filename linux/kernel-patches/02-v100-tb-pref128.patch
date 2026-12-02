@@ -1,0 +1,340 @@
+--- a/drivers/pci/setup-bus.c	2026-11-14 15:19:14.736662369 +0100
++++ b/drivers/pci/setup-bus.c	2026-11-14 23:25:44.598519909 +0100
+@@ -23,6 +23,8 @@
+ #include <linux/cache.h>
+ #include <linux/slab.h>
+ #include <linux/acpi.h>
++#include <linux/dmi.h>
++#include <linux/sizes.h>
+ #include "pci.h"
+ 
+ 
+@@ -53,6 +55,47 @@
+ 	       !strcmp(name, "0000:06:04.0");
+ }
+ 
++/*
++ * Opt-in boot-time 64-bit prefetchable window reservation for the verified
++ * iMac18,3 host-side Thunderbolt branch (0000:00:1c.4 -> 0000:05:00.0 ->
++ * 0000:06:01.0). Enable with v100_tb_pref128=1.
++ */
++#define V100_TB_PREF128_MIN_SIZE	(128ULL * SZ_1G)
++#define V100_TB_PREF128_MIN_ALIGN	(32ULL * SZ_1G)
++
++#define V100_TB_RP_DEVFN		PCI_DEVFN(0x1c, 4)
++#define V100_TB_UP_DEVFN		PCI_DEVFN(0x00, 0)
++#define V100_TB_HP_DEVFN		PCI_DEVFN(0x01, 0)
++
++#define V100_TB_RP_DEVICE_ID		0xa114
++#define V100_TB_UP_DEVICE_ID		0x1578
++#define V100_TB_HP_DEVICE_ID		0x15d3
++
++static bool v100_tb_pref128;
++static bool v100_tb_pref128_checked;
++static bool v100_tb_pref128_active;
++static struct pci_dev *v100_tb_rp_bridge;
++static struct pci_dev *v100_tb_up_bridge;
++static struct pci_dev *v100_tb_hp_bridge;
++
++static int __init v100_tb_pref128_setup(char *str)
++{
++	if (!str || !*str) {
++		v100_tb_pref128 = true;
++		return 1;
++	}
++	if (*str != '=')
++		return 0;
++	return kstrtobool(str + 1, &v100_tb_pref128) == 0;
++}
++__setup("v100_tb_pref128", v100_tb_pref128_setup);
++
++static bool v100_tb_is_target_hp_bus(const struct pci_bus *bus)
++{
++	return v100_tb_pref128_active && bus && bus->self &&
++	       bus->self == v100_tb_hp_bridge;
++}
++
+ unsigned int pci_flags;
+ EXPORT_SYMBOL_GPL(pci_flags);
+ 
+@@ -874,9 +917,14 @@
+ {
+ 	resource_size_t align = 1, arch_align;
+ 
+-	if (type & IORESOURCE_MEM)
++	if (type & IORESOURCE_MEM) {
+ 		align = PCI_P2P_DEFAULT_MEM_ALIGN;
+-	else if (type & IORESOURCE_IO) {
++		if ((type & (IORESOURCE_PREFETCH | IORESOURCE_MEM_64)) ==
++		    (IORESOURCE_PREFETCH | IORESOURCE_MEM_64) &&
++		    v100_tb_is_target_hp_bus(bus))
++			align = max_t(resource_size_t, align,
++				      V100_TB_PREF128_MIN_ALIGN);
++	} else if (type & IORESOURCE_IO) {
+ 		/*
+ 		 * Per spec, I/O windows are 4K-aligned, but some bridges have
+ 		 * an extension to support 1K alignment.
+@@ -1322,11 +1370,24 @@
+ 		mask = IORESOURCE_MEM;
+ 		prefmask = IORESOURCE_MEM | IORESOURCE_PREFETCH;
+ 		if (pref && (pref->flags & IORESOURCE_MEM_64)) {
++			resource_size_t pref_min_size;
++			resource_size_t pref_add_size;
++
+ 			prefmask |= IORESOURCE_MEM_64;
++			if (v100_tb_is_target_hp_bus(bus)) {
++				pref_min_size = max_t(resource_size_t,
++						      additional_mmio_pref_size,
++						      V100_TB_PREF128_MIN_SIZE);
++				pref_add_size = 0;
++				additional_mmio_pref_size = 0;
++			} else {
++				pref_min_size = realloc_head ?
++						0 : additional_mmio_pref_size;
++				pref_add_size = additional_mmio_pref_size;
++			}
+ 			ret = pbus_size_mem(bus, prefmask, prefmask,
+ 				prefmask, prefmask,
+-				realloc_head ? 0 : additional_mmio_pref_size,
+-				additional_mmio_pref_size, realloc_head);
++				pref_min_size, pref_add_size, realloc_head);
+ 
+ 			/*
+ 			 * If successful, all non-prefetchable resources
+@@ -1633,6 +1694,219 @@
+ 	}
+ }
+ 
++static struct pci_dev *v100_tb_find_child_bridge(const struct pci_bus *bus,
++						 unsigned int devfn)
++{
++	struct pci_dev *dev;
++
++	if (!bus)
++		return NULL;
++
++	list_for_each_entry(dev, &bus->devices, bus_list) {
++		if (dev->devfn == devfn)
++			return dev;
++	}
++
++	return NULL;
++}
++
++static bool v100_tb_validate_bridge(const struct pci_dev *dev, int busnr,
++				    unsigned int devfn,
++				    unsigned short vendor,
++				    unsigned short device,
++				    bool require_hotplug)
++{
++	const struct resource *pref;
++	unsigned long req_flags = IORESOURCE_MEM | IORESOURCE_PREFETCH |
++				  IORESOURCE_MEM_64;
++
++	if (!dev || !dev->bus || !dev->subordinate)
++		return false;
++	if (pci_domain_nr(dev->bus) != 0 || dev->bus->number != busnr ||
++	    dev->devfn != devfn)
++		return false;
++	if (dev->vendor != vendor || dev->device != device)
++		return false;
++	if ((dev->class >> 8) != PCI_CLASS_BRIDGE_PCI ||
++	    dev->hdr_type != PCI_HEADER_TYPE_BRIDGE)
++		return false;
++	if (require_hotplug && !dev->is_hotplug_bridge)
++		return false;
++	if (!dev->pref_window || !dev->pref_64_window)
++		return false;
++
++	pref = &dev->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
++	if ((pref->flags & req_flags) != req_flags)
++		return false;
++
++	return true;
++}
++
++static bool v100_tb_has_high_root_aperture(struct pci_bus *root_bus,
++					   struct resource **high_res)
++{
++	struct resource *r;
++
++	pci_bus_for_each_resource(root_bus, r) {
++		if (!r || !(r->flags & IORESOURCE_MEM))
++			continue;
++		if (r->end > 0xffffffffULL &&
++		    resource_size(r) >= V100_TB_PREF128_MIN_SIZE) {
++			if (high_res)
++				*high_res = r;
++			return true;
++		}
++	}
++
++	return false;
++}
++
++static bool v100_tb_pref_tree_safe(const struct resource *rp_pref,
++				   const struct resource *up_pref,
++				   const struct resource *hp_pref)
++{
++	if (!rp_pref->parent || !up_pref->parent || !hp_pref->parent)
++		return false;
++	if (hp_pref->parent != up_pref || hp_pref->child)
++		return false;
++	if (up_pref->parent != rp_pref || up_pref->child != hp_pref ||
++	    hp_pref->sibling)
++		return false;
++	if (rp_pref->child != up_pref || up_pref->sibling)
++		return false;
++
++	return true;
++}
++
++static void v100_tb_pref128_prepare_root_bus(struct pci_bus *bus)
++{
++	unsigned long pref_type = IORESOURCE_MEM | IORESOURCE_PREFETCH |
++				  IORESOURCE_MEM_64;
++	struct resource *rp_pref, *up_pref, *hp_pref, *high_win = NULL;
++	struct pci_dev *rp, *up, *hp;
++
++	if (!v100_tb_pref128 || v100_tb_pref128_checked)
++		return;
++	if (!pci_is_root_bus(bus) || pci_domain_nr(bus) != 0 ||
++	    bus->number != 0)
++		return;
++
++	v100_tb_pref128_checked = true;
++
++	if (!dmi_match(DMI_SYS_VENDOR, "Apple Inc.") ||
++	    !dmi_match(DMI_PRODUCT_NAME, "iMac18,3") ||
++	    !dmi_match(DMI_BOARD_NAME, "Mac-BE088AF8C5EB4FA2")) {
++		dev_info(&bus->dev,
++			 "V100PREF128: skipped (machine DMI mismatch)\n");
++		return;
++	}
++
++	rp = v100_tb_find_child_bridge(bus, V100_TB_RP_DEVFN);
++	if (!v100_tb_validate_bridge(rp, 0x00, V100_TB_RP_DEVFN,
++				     PCI_VENDOR_ID_INTEL,
++				     V100_TB_RP_DEVICE_ID, false) ||
++	    rp->bus != bus) {
++		dev_info(&bus->dev,
++			 "V100PREF128: skipped (root port 0000:00:1c.4 validation failed)\n");
++		return;
++	}
++
++	up = v100_tb_find_child_bridge(rp->subordinate, V100_TB_UP_DEVFN);
++	if (!v100_tb_validate_bridge(up, 0x05, V100_TB_UP_DEVFN,
++				     PCI_VENDOR_ID_INTEL,
++				     V100_TB_UP_DEVICE_ID, false) ||
++	    up->bus != rp->subordinate) {
++		pci_info(rp,
++			 "V100PREF128: skipped (upstream port 0000:05:00.0 validation failed)\n");
++		return;
++	}
++
++	hp = v100_tb_find_child_bridge(up->subordinate, V100_TB_HP_DEVFN);
++	if (!v100_tb_validate_bridge(hp, 0x06, V100_TB_HP_DEVFN,
++				     PCI_VENDOR_ID_INTEL,
++				     V100_TB_HP_DEVICE_ID, true) ||
++	    hp->bus != up->subordinate) {
++		pci_info(up,
++			 "V100PREF128: skipped (hotplug port 0000:06:01.0 validation failed)\n");
++		return;
++	}
++
++	if (!list_empty(&hp->subordinate->devices)) {
++		pci_info(hp,
++			 "V100PREF128: skipped (subordinate %pR already populated at boot)\n",
++			 &hp->subordinate->busn_res);
++		return;
++	}
++
++	if (!v100_tb_has_high_root_aperture(bus, &high_win)) {
++		pci_info(hp,
++			 "V100PREF128: skipped (no 64-bit root window >= %#llx)\n",
++			 (unsigned long long)V100_TB_PREF128_MIN_SIZE);
++		return;
++	}
++
++	rp_pref = &rp->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
++	up_pref = &up->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
++	hp_pref = &hp->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
++
++	if (!v100_tb_pref_tree_safe(rp_pref, up_pref, hp_pref)) {
++		pci_info(hp,
++			 "V100PREF128: skipped (unsafe prefetchable resource tree rp=%pR up=%pR hp=%pR)\n",
++			 rp_pref, up_pref, hp_pref);
++		return;
++	}
++
++	pci_info(hp,
++		 "V100PREF128: validated iMac18,3 path %s -> %s -> %s in root window %pR\n",
++		 pci_name(rp), pci_name(up), pci_name(hp), high_win);
++	pci_info(hp,
++		 "V100PREF128: releasing boot pref windows rp=%pR up=%pR hp=%pR; requesting min=%#llx align=%#llx\n",
++		 rp_pref, up_pref, hp_pref,
++		 (unsigned long long)V100_TB_PREF128_MIN_SIZE,
++		 (unsigned long long)V100_TB_PREF128_MIN_ALIGN);
++
++	/*
++	 * Release leaf-to-root so each window has no remaining children when
++	 * detached from the resource tree. Non-prefetchable and I/O windows
++	 * are left untouched.
++	 */
++	pci_bridge_release_resources(hp->subordinate, pref_type);
++	pci_bridge_release_resources(up->subordinate, pref_type);
++	pci_bridge_release_resources(rp->subordinate, pref_type);
++
++	if (hp_pref->parent || up_pref->parent || rp_pref->parent) {
++		pci_warn(hp,
++			 "V100PREF128: aborting reservation (bridge window release incomplete rp_parent=%u up_parent=%u hp_parent=%u)\n",
++			 !!rp_pref->parent, !!up_pref->parent,
++			 !!hp_pref->parent);
++		return;
++	}
++
++	v100_tb_rp_bridge = rp;
++	v100_tb_up_bridge = up;
++	v100_tb_hp_bridge = hp;
++	v100_tb_pref128_active = true;
++}
++
++static void v100_tb_pref128_log_result(struct pci_bus *bus)
++{
++	struct resource *rp_pref, *up_pref, *hp_pref;
++
++	if (!v100_tb_pref128_active || !pci_is_root_bus(bus) ||
++	    pci_domain_nr(bus) != 0 || bus->number != 0)
++		return;
++
++	rp_pref = &v100_tb_rp_bridge->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
++	up_pref = &v100_tb_up_bridge->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
++	hp_pref = &v100_tb_hp_bridge->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
++
++	pci_info(v100_tb_hp_bridge,
++		 "V100PREF128: final pref windows rp=%pR (assigned=%u) up=%pR (assigned=%u) hp=%pR (assigned=%u); inspect /proc/iomem and sysfs resource\n",
++		 rp_pref, !!rp_pref->parent,
++		 up_pref, !!up_pref->parent,
++		 hp_pref, !!hp_pref->parent);
++}
++
+ enum release_type {
+ 	leaf_only,
+ 	whole_subtree,
+@@ -2114,6 +2388,8 @@
+ 			 max_depth, pci_try_num);
+ 	}
+ 
++	v100_tb_pref128_prepare_root_bus(bus);
++
+ again:
+ 	/*
+ 	 * Last try will use add_list, otherwise will try good to have as must
+@@ -2187,6 +2463,7 @@
+ dump:
+ 	/* Dump the resource on buses */
+ 	pci_bus_dump_resources(bus);
++	v100_tb_pref128_log_result(bus);
+ }
+ 
+ void pci_assign_unassigned_resources(void)

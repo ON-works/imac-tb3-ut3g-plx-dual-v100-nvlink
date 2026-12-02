@@ -1,0 +1,42 @@
+# Legacy captures, external review bundles, USB backups, and superseded tracks (preserved locally, excluded from Git)
+archive/
+
+# Compiled binaries, kernel packages, Windows drivers, crash dumps & traces
+*.deb
+*.iso
+*.img
+*.ko
+*.o
+*.obj
+*.elf
+*.efi
+*.pch
+*.exe
+*.dll
+*.sys
+*.cat
+*.pdb
+*.dmp
+*.etl
+*.evtx
+*.tar.gz
+*.tar.bz2
+*.tar.xz
+*.zip
+build/
+x64/
+__pycache__/
+*.pyc
+
+# Local secrets, signing keys, certificates & editor metadata
+*.key
+*.pem
+*.pfx
+*.cer
+*.pvk
+*.spc
+.switcher_api_key
+.vscode/
+.clineignore
+.DS_Store
+Thumbs.db

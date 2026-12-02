@@ -1,0 +1,85 @@
+--- a/drivers/pci/setup-bus.c
++++ b/drivers/pci/setup-bus.c
+@@ -25,6 +25,34 @@
+ #include <linux/acpi.h>
+ #include "pci.h"
+ 
++
++/*
++ * Experimental PCI sizing telemetry only.
++ * Enable with v100_pci_trace=1.
++ */
++static bool v100_pci_trace;
++
++static int __init v100_pci_trace_setup(char *str)
++{
++	return kstrtobool(str, &v100_pci_trace) == 0;
++}
++__setup("v100_pci_trace=", v100_pci_trace_setup);
++
++static bool v100_trace_bus(struct pci_bus *bus)
++{
++	const char *name;
++
++	if (!v100_pci_trace || !bus->self)
++		return false;
++
++	name = pci_name(bus->self);
++	return !strcmp(name, "0000:00:1c.4") ||
++	       !strcmp(name, "0000:05:00.0") ||
++	       !strcmp(name, "0000:06:01.0") ||
++	       !strcmp(name, "0000:06:02.0") ||
++	       !strcmp(name, "0000:06:04.0");
++}
++
+ unsigned int pci_flags;
+ EXPORT_SYMBOL_GPL(pci_flags);
+ 
+@@ -933,6 +961,8 @@
+ 		return;
+ 	}
+ 
++
++
+ 	b_res->start = min_align;
+ 	b_res->end = b_res->start + size0 - 1;
+ 	b_res->flags |= IORESOURCE_STARTALIGN;
+@@ -1005,6 +1035,18 @@
+ 	if (!b_res)
+ 		return -ENOSPC;
+ 
++	if (v100_trace_bus(bus))
++		pci_info(bus->self,
++			 "V100TRACE size-enter mask=%lx type=%lx "
++			 "min=%#llx add=%#llx optional=%u assigned=%u "
++			 "empty=%u window=%pR\n",
++			 mask, type,
++			 (unsigned long long)min_size,
++			 (unsigned long long)add_size,
++			 !!realloc_head, !!b_res->parent,
++			 list_empty(&bus->devices), b_res);
++
++
+ 	/* If resource is already assigned, nothing more to do */
+ 	if (b_res->parent)
+ 		return 0;
+@@ -1086,6 +1128,19 @@
+ 		b_res->flags = 0;
+ 		return 0;
+ 	}
++	
++	if (v100_trace_bus(bus))
++		pci_info(bus->self,
++			 "V100TRACE size-result demand=%#llx "
++			 "size0=%#llx size1=%#llx "
++			 "min_align=%#llx add_align=%#llx "
++			 "children_add=%#llx\n",
++			 (unsigned long long)size,
++			 (unsigned long long)size0,
++			 (unsigned long long)size1,
++			 (unsigned long long)min_align,
++			 (unsigned long long)add_align,
++			 (unsigned long long)children_add_size);
+ 	b_res->start = min_align;
+ 	b_res->end = size0 + min_align - 1;
+ 	b_res->flags |= IORESOURCE_STARTALIGN;
