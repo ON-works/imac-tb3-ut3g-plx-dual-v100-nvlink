@@ -72,8 +72,8 @@ See [`benchmarks/README.md`](benchmarks/README.md) for full benchmark methodolog
 | [`docs/agent-orientation.md`](docs/agent-orientation.md) | Curated map of assets, verified conclusions, and permanent guardrails for engineers & AI agents |
 | [`linux/kernel-patches/`](linux/kernel-patches/README.md) | Ordered 4-patch Linux `6.8` stack (`01..04`), `CHECKSUMS.sha256`, and exact Ubuntu `6.8.0-149.149` build guide |
 | [`linux/harness/`](linux/harness/either_port_harness.c) | Standalone 17-check C userspace logic simulator for `v100_tb_mode=either` (`-Werror`, complements hardware-verified boots) |
-| [`linux/scripts/`](linux/scripts/) | CUDA verification (`cuda_v100_verify.c`), `v100-safe-eject.sh`, hot-swap ergonomics setup, and GRUB helpers |
-| [`linux/llm-reference/`](linux/llm-reference/README.md) | BDF-independent GPU UUID resolver (`resolve_v100_gpus.py`), Open WebUI model switcher, and example config |
+| [`linux/scripts/`](linux/scripts/) | CUDA verification (`cuda_v100_verify.c`), `v100-safe-eject.sh`, desktop eject wrapper (`v100-safe-eject-desktop.sh`), `GPU_B` reservation launcher (`v100-run-on-gpu-b.sh`), hot-swap setup, and GRUB helpers |
+| [`linux/llm-reference/`](linux/llm-reference/README.md) | BDF-independent GPU UUID resolver (`resolve_v100_gpus.py`), Open WebUI/OpenCode model switcher (`GPU_B` `HTTP 409` guard), GNOME top-bar indicator (`v100-tray-indicator.py`), and example config |
 | [`windows/V100BridgeRequirements/`](windows/V100BridgeRequirements/README.md) | Bridge-only WDM filter driver source + verified `0.1.5.4` INF + build/test-sign/install/rollback scripts |
 | [`windows/dxgi-fence-proxy/`](windows/dxgi-fence-proxy/README.md) | Optional app-local DX12 `dxgi.dll` pre-present fence proxy source (`dxgi_fence_proxy.cpp`, MASM thunks, `.def`) |
 | [`windows/scripts/`](windows/scripts/) | TCC/WDDM mode switcher, tray helper, locked workload launcher, and PCIe/boot diagnostics |

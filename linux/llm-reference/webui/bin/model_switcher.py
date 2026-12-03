@@ -52,6 +52,44 @@ DEFAULT_OVERTAKE_MAX_REQUESTS = 4
 DEFAULT_OVERTAKE_GRACE_SECONDS = 3.0
 DEFAULT_RESERVATION_TTL_SECONDS = 180.0
 DEFAULT_MAX_CONCURRENCY = 1
+GPU_B_SIM_LOCK_FILE = os.environ.get("V100_GPU_B_LOCK_FILE", "/tmp/v100-gpu-b-sim.lock")
+
+
+def _spec_uses_gpu_b(spec: "ModelSpec") -> bool:
+    cmd = list(getattr(spec, "command", []) or [])
+    for i, tok in enumerate(cmd):
+        if tok == "--gpus" and i + 1 < len(cmd):
+            if "B" in str(cmd[i + 1]).upper():
+                return True
+        if tok == "--tp" and i + 1 < len(cmd):
+            try:
+                if int(cmd[i + 1]) >= 2:
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def _is_gpu_b_reserved(lock_path: str | None = None) -> bool:
+    path = lock_path or os.environ.get("V100_GPU_B_LOCK_FILE", GPU_B_SIM_LOCK_FILE)
+    if not os.path.exists(path):
+        return False
+    fd: int | None = None
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_.:-]")
 
@@ -1613,7 +1651,9 @@ def build_app(manager: SwitcherManager, *, api_key: str | None = None) -> web.Ap
         return web.json_response(manager.catalog_entry(model_id, spec))
 
     async def handle_status(_request: web.Request) -> web.Response:
-        return web.json_response(manager.snapshot_status())
+        snap = manager.snapshot_status()
+        snap["gpu_b_reserved"] = _is_gpu_b_reserved()
+        return web.json_response(snap)
 
     async def handle_models_load(request: web.Request) -> web.Response:
         try:
@@ -1623,6 +1663,19 @@ def build_app(manager: SwitcherManager, *, api_key: str | None = None) -> web.Ap
         model_id = body.get("model") if isinstance(body, dict) else None
         if not model_id or not isinstance(model_id, str):
             return web.json_response({"error": {"message": "'model' field is required"}}, status=400)
+        if model_id in manager.specs and _spec_uses_gpu_b(manager.specs[model_id]) and _is_gpu_b_reserved():
+            return web.json_response(
+                {
+                    "error": {
+                        "message": (
+                            f"Model '{model_id}' requires GPU_B, which is currently reserved by an active "
+                            f"simulation ({os.environ.get('V100_GPU_B_LOCK_FILE', GPU_B_SIM_LOCK_FILE)}). "
+                            "Select a GPU_A-only model or wait for the simulation to finish."
+                        )
+                    }
+                },
+                status=409,
+            )
         ctx = _extract_request_context(request)
         try:
             immediate_spec, ticket = await manager.enqueue_load(model_id, ctx=ctx)
@@ -1905,6 +1958,20 @@ def build_app(manager: SwitcherManager, *, api_key: str | None = None) -> web.Ap
             return web.json_response(
                 {"error": {"message": f"Unknown model '{model_id}'"}},
                 status=404,
+            )
+
+        if _spec_uses_gpu_b(manager.specs[model_id]) and _is_gpu_b_reserved():
+            return web.json_response(
+                {
+                    "error": {
+                        "message": (
+                            f"Model '{model_id}' requires GPU_B, which is currently reserved by an active "
+                            f"simulation ({os.environ.get('V100_GPU_B_LOCK_FILE', GPU_B_SIM_LOCK_FILE)}). "
+                            "Select a GPU_A-only model or wait for the simulation to finish."
+                        )
+                    }
+                },
+                status=409,
             )
 
         ctx = _extract_request_context(request)
