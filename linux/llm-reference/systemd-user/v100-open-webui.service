@@ -1,0 +1,16 @@
+[Unit]
+Description=V100 Local Lab — Open WebUI (:8080, CPU-only)
+Requires=v100-switcher.service
+After=v100-switcher.service network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/v100-llm/webui
+ExecStart=%h/v100-llm/webui/bin/run-webui-service.sh
+KillMode=control-group
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

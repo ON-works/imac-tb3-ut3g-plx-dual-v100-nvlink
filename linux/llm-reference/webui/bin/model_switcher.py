@@ -38,12 +38,12 @@ from urllib.parse import urlparse
 import aiohttp
 from aiohttp import web
 
-RESOLVE_GPUS_SCRIPT = os.path.expanduser("~/v100-llm/bin/resolve_v100_gpus.py")
-LOG_DIR = Path.home() / "v100-llm/webui/logs"
+RESOLVE_GPUS_SCRIPT = f"{Path.home()}/v100-llm/bin/resolve_v100_gpus.py"
+LOG_DIR = Path(f"{Path.home()}/v100-llm/webui/logs")
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8100
-DEFAULT_MAX_QUEUE_DEPTH = 24
-DEFAULT_MAX_CLIENT_QUEUE = 8
+DEFAULT_MAX_QUEUE_DEPTH = 32
+DEFAULT_MAX_CLIENT_QUEUE = 24
 DEFAULT_MAX_SSE_CLIENTS = 8
 DEFAULT_QUEUE_WAIT_TIMEOUT = 600.0
 DEFAULT_FAILURE_COOLDOWN = 10.0
@@ -52,7 +52,10 @@ DEFAULT_OVERTAKE_MAX_REQUESTS = 4
 DEFAULT_OVERTAKE_GRACE_SECONDS = 3.0
 DEFAULT_RESERVATION_TTL_SECONDS = 180.0
 DEFAULT_MAX_CONCURRENCY = 1
-GPU_B_SIM_LOCK_FILE = os.environ.get("V100_GPU_B_LOCK_FILE", "/tmp/v100-gpu-b-sim.lock")
+GPU_B_SIM_LOCK_FILE = os.environ.get(
+    "V100_GPU_B_LOCK_FILE",
+    f"{os.environ.get('XDG_RUNTIME_DIR', '/run/user/1000')}/v100-gpu-b-sim.lock",
+)
 
 
 def _spec_uses_gpu_b(spec: "ModelSpec") -> bool:
@@ -223,7 +226,7 @@ def load_catalog(config_path: Path, api_host: str) -> tuple[dict[str, ModelSpec]
             owned_by=str(cfg.get("owned_by", "v100-local")),
             backend_type=str(cfg.get("backend_type", "llamacpp")),
             port=int(cfg["port"]),
-            cwd=str(cfg.get("cwd", os.path.expanduser("~/v100-llm"))),
+            cwd=str(cfg.get("cwd", f"{Path.home()}/v100-llm")),
             health_url=str(cfg["health_url"]),
             startup_timeout_seconds=startup_timeout,
             eta_seconds=int(cfg.get("eta_seconds", max(10, startup_timeout // 3))),
@@ -387,6 +390,48 @@ class SwitcherManager:
         self._ttl_task: asyncio.Task[None] | None = None
         self._closing: bool = False
 
+        # Pin active model (default True): prevent automatic inference-triggered swaps;
+        # require explicit manual switch (/models/load) or unload (/models/unload).
+        self.pin_state_file: Path = Path(
+            os.environ.get("V100_SWITCHER_PIN_FILE", f"{Path.home()}/v100-llm/webui/data/.switcher_pin_active")
+        )
+        self.pin_active_model: bool = self._load_pin_state()
+        self.pin_reroute_count: int = 0
+        self.last_rerouted_from: str | None = None
+        self.last_rerouted_to: str | None = None
+
+    def _load_pin_state(self) -> bool:
+        try:
+            if self.pin_state_file.exists():
+                data = json.loads(self.pin_state_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and "pin_active_model" in data:
+                    return bool(data["pin_active_model"])
+        except Exception as exc:
+            log.warning("Failed reading pin state file %s: %s", self.pin_state_file, exc)
+        return True
+
+    def set_pin_active_model(self, pinned: bool) -> bool:
+        self.pin_active_model = bool(pinned)
+        try:
+            self.pin_state_file.parent.mkdir(parents=True, exist_ok=True)
+            self.pin_state_file.write_text(
+                json.dumps({"pin_active_model": self.pin_active_model}) + "\n",
+                encoding="utf-8",
+            )
+        except Exception as exc:
+            log.warning("Failed persisting pin state file %s: %s", self.pin_state_file, exc)
+        log.info("Pin active model set to %s", self.pin_active_model)
+        return self.pin_active_model
+
+    def pinned_resident_model(self) -> str | None:
+        if not self.pin_active_model:
+            return None
+        if self.state == "loading" and self.target_model and self.target_model in self.specs:
+            return self.target_model
+        if self.active_model and self._backend_alive() and self.active_model in self.specs:
+            return self.active_model
+        return None
+
     def _effective_max_concurrency(self, spec: ModelSpec) -> int:
         if self.default_max_concurrency is not None:
             return self.default_max_concurrency
@@ -518,6 +563,10 @@ class SwitcherManager:
             "overtake_remaining": self._overtake_remaining,
             "overtake_closed": self._overtake_closed,
             "ttl_seconds": self.ttl_seconds,
+            "pin_active_model": self.pin_active_model,
+            "pin_reroute_count": self.pin_reroute_count,
+            "last_rerouted_from": self.last_rerouted_from,
+            "last_rerouted_to": self.last_rerouted_to,
             "models": list(self.specs.keys()),
             "recent_traces": list(self.recent_traces)[-20:],
         }
@@ -1122,6 +1171,13 @@ class SwitcherManager:
                         )
                         # Wait until admitted reservations drain before swapping away or unloading.
                         if not same_hot and (self.reservations or self.executing_tokens or self.active_requests > 0):
+                            try:
+                                await asyncio.wait_for(self.state_cond.wait(), timeout=0.5)
+                            except asyncio.TimeoutError:
+                                pass
+                            continue
+                        # Wait when same-model cohort slots are full so we never busy-spin the event loop.
+                        if same_hot and len(self.reservations) >= self.cohort_batch_limit:
                             try:
                                 await asyncio.wait_for(self.state_cond.wait(), timeout=0.5)
                             except asyncio.TimeoutError:
@@ -1960,6 +2016,21 @@ def build_app(manager: SwitcherManager, *, api_key: str | None = None) -> web.Ap
                 status=404,
             )
 
+        pinned_id = manager.pinned_resident_model()
+        if pinned_id is not None and model_id != pinned_id:
+            manager.pin_reroute_count += 1
+            manager.last_rerouted_from = model_id
+            manager.last_rerouted_to = pinned_id
+            log.info(
+                "Pinned active model [%s]: rerouting inference request for [%s] without unloading (count=%d)",
+                pinned_id,
+                model_id,
+                manager.pin_reroute_count,
+            )
+            payload["model"] = pinned_id
+            raw_body = json.dumps(payload).encode("utf-8")
+            model_id = pinned_id
+
         if _spec_uses_gpu_b(manager.specs[model_id]) and _is_gpu_b_reserved():
             return web.json_response(
                 {
@@ -2084,6 +2155,21 @@ def build_app(manager: SwitcherManager, *, api_key: str | None = None) -> web.Ap
             elif res.token in manager.reservations:
                 await manager.cancel_reservation(res.token)
 
+    async def handle_switcher_pin(request: web.Request) -> web.Response:
+        raw = await request.read()
+        pinned: bool | None = None
+        if raw:
+            try:
+                body = json.loads(raw)
+                if isinstance(body, dict) and "pinned" in body:
+                    pinned = bool(body["pinned"])
+            except json.JSONDecodeError as exc:
+                return web.json_response({"error": {"message": f"Invalid JSON body: {exc}"}}, status=400)
+        if pinned is None:
+            pinned = not manager.pin_active_model
+        new_val = manager.set_pin_active_model(pinned)
+        return web.json_response({"status": "ok", "pin_active_model": new_val})
+
     app.router.add_get("/health", handle_health)
     app.router.add_get("/models", handle_models)
     app.router.add_post("/models", handle_models_unsupported)
@@ -2093,6 +2179,7 @@ def build_app(manager: SwitcherManager, *, api_key: str | None = None) -> web.Ap
     app.router.add_post("/models/unload", handle_models_unload)
     app.router.add_get("/models/sse", handle_models_sse)
     app.router.add_get("/v1/switcher/status", handle_status)
+    app.router.add_post("/v1/switcher/pin", handle_switcher_pin)
     app.router.add_post("/v1/switcher/unload", handle_models_unload)
     app.router.add_get("/v1/models", handle_models)
     app.router.add_get("/v1/models/{model_id:.+}", handle_model_detail)
@@ -2133,7 +2220,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="On-demand Dual-V100 model switcher proxy")
     parser.add_argument(
         "--config",
-        default=os.path.expanduser("~/v100-llm/webui/conf/switcher_models.json"),
+        default=f"{Path.home()}/v100-llm/webui/conf/switcher_models.json",
         help="Path to switcher_models.json",
     )
     parser.add_argument("--host", default=DEFAULT_HOST, help="Switcher HTTP bind host (default: 127.0.0.1)")
@@ -2151,7 +2238,7 @@ def main() -> int:
     parser.add_argument("--api-key", default="", help="Bearer token required on protected routes")
     parser.add_argument(
         "--api-key-file",
-        default=os.path.expanduser("~/v100-llm/webui/data/.switcher_api_key"),
+        default=f"{Path.home()}/v100-llm/webui/data/.switcher_api_key",
         help="Optional file containing bearer token",
     )
     parser.add_argument("--no-auth", action="store_true", help="Disable bearer auth (local testing only)")

@@ -14,8 +14,8 @@ if [[ $# -eq 0 ]]; then
 fi
 
 WORKLOAD_LOCK="/run/v100-workload.lock"
-SIM_LOCK="${V100_GPU_B_LOCK_FILE:-/tmp/v100-gpu-b-sim.lock}"
-RESOLVER="${V100_RESOLVER:-$HOME/v100-llm/bin/resolve_v100_gpus.py}"
+SIM_LOCK="${V100_GPU_B_LOCK_FILE:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/v100-gpu-b-sim.lock}"
+RESOLVER="${HOME}/v100-llm/bin/resolve_v100_gpus.py"
 
 GPU_B_UUID="$("$RESOLVER" --select B --format csv)"
 if [[ -z "$GPU_B_UUID" ]]; then

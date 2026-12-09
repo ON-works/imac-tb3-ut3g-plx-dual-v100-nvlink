@@ -1,0 +1,16 @@
+[Unit]
+Description=Dual Tesla V100 On-Demand Model Switcher (:8100)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/v100-llm/webui
+ExecStartPre=/usr/bin/bash -c 'mkdir -p %h/v100-llm/webui/data && if [ ! -s %h/v100-llm/webui/data/.switcher_api_key ]; then (umask 077; %h/v100-llm/webui/venv/bin/python -c "import secrets; print(secrets.token_urlsafe(32))" > %h/v100-llm/webui/data/.switcher_api_key); fi && chmod 600 %h/v100-llm/webui/data/.switcher_api_key'
+ExecStart=%h/v100-llm/webui/venv/bin/python %h/v100-llm/webui/bin/model_switcher.py --config %h/v100-llm/webui/conf/switcher_models.json --host 127.0.0.1 --port 8100 --api-host 127.0.0.1 --api-key-file %h/v100-llm/webui/data/.switcher_api_key --preload none
+KillMode=control-group
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
