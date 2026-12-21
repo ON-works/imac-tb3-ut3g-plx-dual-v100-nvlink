@@ -1,6 +1,6 @@
 # Dual-V100 Local LLM Workspace (`/home/<user>/v100-llm`)
 
-Self-contained dual-stack inference environment on `6.8.12-v100demand1` (NVIDIA `580.178.04`, CUDA `12.8.93`) preserving host boot, kernel, Xorg/AMD display (`amdgpu`), and Thunderbolt hotplug invariants.
+Self-contained dual-stack inference environment on `6.8.12-v100either2` (NVIDIA `580.178.04`, CUDA `12.8.93`) preserving host boot, kernel, Xorg/AMD display (`amdgpu`), and Thunderbolt hotplug invariants.
 
 ## Directory Layout
 - `/home/<user>/v100-llm/bin/` — Shared UUID resolver (`resolve_v100_gpus.py`), TB3 copy benchmark (`tb_transfer_bench`), endpoint evaluator (`eval_openai_endpoint.py`), and audited host helpers (`install_phase1_host_deps.sh`, `install_python312_dev.sh`, `mount_shared_ntfs.sh`).
@@ -51,7 +51,7 @@ Both launchers validate UUIDs at startup via `resolve_v100_gpus.py --format csv`
 ### Open WebUI (Localhost + Wi-Fi LAN Web GUI)
 Serves a ChatGPT-style web interface on `http://127.0.0.1:8080` and your LAN IP (`http://<LAN_IP>:8080`) with vision uploads, PDF/file RAG (CPU-only, 0 MiB V100 VRAM), and authentication enabled by default:
 ```bash
-# Default unified switcher preset: boots cold (0 MiB VRAM), exposes all 7 local models in Open WebUI, swaps automatically on demand with Bearer auth (.switcher_api_key)
+# Default unified switcher preset: boots cold (0 MiB VRAM), exposes all configured models in Open WebUI, swaps automatically on demand with Bearer auth (.switcher_api_key)
 /home/<user>/v100-llm/webui/bin/run-webui-stack.sh --preset auto-switch --preload none
 
 # Dedicated 1Cat preset: 1Cat TP=2 NVFP4 + MTP4 (~133 tok/s) + Vision + Tool Calling
@@ -66,6 +66,31 @@ Serves a ChatGPT-style web interface on `http://127.0.0.1:8080` and your LAN IP 
 # Optional: also expose raw OpenAI /v1 API ports on 0.0.0.0
 /home/<user>/v100-llm/webui/bin/run-webui-stack.sh --preset 1cat-unified --lan-api
 ```
+
+## Catalog ↔ OpenCode Model Sync
+
+`webui/conf/switcher_models.json` is the single source of truth for the exposed catalog; each spec can carry `short_name`, `eta_seconds`, `max_concurrency`, `requires_gpu_b`, and an `opencode` metadata block (all optional — see `webui/conf/switcher_models.example.json`). `bin/check_v100_catalog_sync.py` validates catalog↔OpenCode agreement (read-only drift check by default) and `--sync` regenerates the `providers.v100-local.models` block of `~/.config/opencode/opencode.json` from the catalog file (backups under `~/.config/opencode/backups/`). Remote LAN engines are sibling OpenCode providers and are deliberately NOT part of this catalog — the catalog owns locally-managed GPU backends only.
+
+## Top-Bar Indicator & systemd `--user` Units
+
+`webui/bin/v100-tray-indicator.py` is a zero-dependency GNOME top-bar item (StatusNotifierItem +
+dbusmenu, hosted by `ubuntu-appindicators`) showing the live loaded model, GPU temps/power, and
+one-click Load / Switch / Unload / Pin controls. The top-bar label carries a 📌 marker while the
+model pin is active (`pin_active_model`, manual-switch-only mode) and `[Sim] ` while `GPU_B` is
+reserved. Refresh is a 3 s single-flight background poll dispatched via `MainContext.invoke_full`
+(never cross-thread `GLib.idle_add` — that spun the main thread to ~100% CPU, fixed 2026-12-06).
+
+The stack runs as three systemd `--user` units (mirrored in [`systemd-user/`](systemd-user/)):
+
+| Unit | Runs |
+|---|---|
+| `v100-tray-indicator.service` | the top-bar indicator |
+| `v100-switcher.service` | `model_switcher.py` on `:8100` |
+| `v100-open-webui.service` | Open WebUI on `:8080` |
+
+Lifecycle helpers live in `linux/scripts/`: `v100-stack-ctl.sh` (status, telemetry pause/resume
+via `$XDG_RUNTIME_DIR/v100-eject-in-progress`, workload stop), `v100-safe-eject-desktop.sh`, and
+the `v100-pre-shutdown` hook (`setup_v100_pre_shutdown.sh` installs it system-wide).
 
 ## Uninstall (Confined to `/home/<user>/v100-llm/`)
 Because all user-space runtimes, caches, binaries, and 7B models live strictly inside `/home/<user>/v100-llm/`:

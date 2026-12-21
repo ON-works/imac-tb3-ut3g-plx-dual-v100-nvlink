@@ -5,8 +5,11 @@
   "models": {
     "Big-Tiger-Gemma-27B-v3-Q6_K_L": {
       "description": "Gemma 3 27B Copywriting & Creative Prose (GGUF Q6_K_L, 64K ctx, Vision) [Exclusive 2xV100 | Queued Compare \u00b7 ~28s est]",
+      "short_name": "Gemma-27B",
       "owned_by": "llamacpp-sm70",
       "backend_type": "llamacpp",
+      "requires_gpu_b": true,
+      "max_concurrency": 1,
       "port": 8101,
       "cwd": "/home/<user>/v100-llm/conservative",
       "health_url": "http://127.0.0.1:8101/v1/models",

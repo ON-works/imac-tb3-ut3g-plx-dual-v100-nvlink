@@ -6,10 +6,18 @@ and implements com.canonical.dbusmenu so you can see live loaded model, ETA,
 GPU VRAM, and gpu_b_reserved status and one-click Load / Switch / Unload from
 the Ubuntu top bar across both Open WebUI and OpenCode.
 
-Design note: refresh is a single 1 s GLib tick that runs synchronously on the
-main loop (state query + nvidia-smi subprocess + label update). The previous
-worker-thread + GLib.idle_add dispatch churned the main thread to ~100% CPU
-- do not reintroduce cross-thread idle dispatch.
+Design note: a 3 s GLib tick spawns a single-flight background poll (switcher
+status + nvidia-smi + model catalog) whose results are handed back to the main
+loop via MainContext.invoke_full (one-shot, 0% spin); GPU polling is skipped
+while the dbusmenu is open. The original worker-thread + GLib.idle_add
+dispatch churned the main thread to ~100% CPU - do not reintroduce
+cross-thread idle dispatch.
+
+Catalog sourcing: when the switcher is up, its /v1/models API is the single
+source of truth for the model list and names; switcher_models.json is only a
+cold-boot fallback and is diffed against the API to annotate models that the
+running switcher has not loaded yet ("awaiting switcher restart"). All switcher
+POST results are surfaced (notification + action log) - never swallow them.
 """
 
 from __future__ import annotations
@@ -20,6 +28,7 @@ import os
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -34,6 +43,12 @@ LAUNCH_DESKTOP_SCRIPT = f"{Path.home()}/v100-llm/webui/bin/launch-desktop.sh"
 TRAY_LAUNCH_LOG = Path(f"{Path.home()}/v100-llm/webui/logs/tray-launch.log")
 ICON_PATH = f"{Path.home()}/.local/share/icons/v100-indicator.svg"
 MENU_OPEN_SAFETY_TIMEOUT_S = 30.0
+ACTION_LOG_PATH = Path(f"{Path.home()}/v100-llm/webui/logs/v100-tray-actions.log")
+# Client POST budget must not expire before the server's own wait budget
+# (queue_wait_timeout + startup_timeout), or we silently abandon a live load.
+LOAD_POST_TIMEOUT_S = 1400.0
+UNLOAD_POST_TIMEOUT_S = 120.0
+PIN_POST_TIMEOUT_S = 30.0
 
 SNI_XML = """
 <node>
@@ -105,15 +120,7 @@ DBUSMENU_XML = """
 """
 
 
-_SHORT_NAMES_CACHE: dict[str, str] = {}
-
-
-def short_model_name(name: str | None) -> str:
-    if not name:
-        return "None"
-    if name in _SHORT_NAMES_CACHE:
-        return _SHORT_NAMES_CACHE[name]
-    return f"{name[:12]}…{name[-7:]}" if len(name) > 20 else name
+_FILE_CATALOG_WARNED = False
 
 
 def read_api_key() -> str:
@@ -123,18 +130,105 @@ def read_api_key() -> str:
         return ""
 
 
-def read_configured_models() -> list[str]:
+def read_configured_models() -> tuple[list[str], dict[str, dict[str, Any]]]:
+    """Parse switcher_models.json. Returns (model_ids, records).
+
+    records[model_id] = {"display", "short", "command", "category", "context"}.
+    Cold-boot fallback and diff source only: when the switcher is up the menu is
+    sourced from its /v1/models API (single source of truth). Failures are
+    logged once and yield empty results; callers keep their previous state.
+    """
+    global _FILE_CATALOG_WARNED
     try:
         data = json.loads(MODELS_JSON_PATH.read_text())
         models = data.get("models") or {}
-        _SHORT_NAMES_CACHE.clear()
+        ids: list[str] = []
+        records: dict[str, dict[str, Any]] = {}
         for mid, cfg in models.items():
-            sn = (cfg or {}).get("short_name")
-            if isinstance(sn, str) and sn.strip():
-                _SHORT_NAMES_CACHE[mid] = sn.strip()
-        return list(models.keys())
+            cfg = cfg or {}
+            ids.append(mid)
+            meta = cfg.get("meta") or {}
+            oc = meta.get("opencode_name") or (cfg.get("opencode") or {}).get("name") or mid
+            sn = cfg.get("short_name")
+            cmd = cfg.get("command")
+            try:
+                context = int(meta.get("context_length") or 0)
+            except (TypeError, ValueError):
+                context = 0
+            records[mid] = {
+                "display": str(oc),
+                "short": sn.strip() if isinstance(sn, str) and sn.strip() else "",
+                "command": [str(p) for p in cmd] if isinstance(cmd, list) else [],
+                "category": str(meta.get("category") or ""),
+                "context": context,
+            }
+        return ids, records
+    except Exception as exc:
+        if not _FILE_CATALOG_WARNED:
+            _FILE_CATALOG_WARNED = True
+            print(f"v100-tray-indicator: failed reading {MODELS_JSON_PATH}: {exc!r}", flush=True)
+        return [], {}
+
+
+def fetch_switcher_catalog() -> list[dict[str, Any]] | None:
+    """GET /v1/models from the live switcher (the authoritative catalog).
+
+    Returns None when the switcher is unreachable or the endpoint fails;
+    otherwise one dict per model: {"id", "opencode_name", "short_name",
+    "requires_gpu_b", "category", "context"} (the trailing fields may be
+    empty/None on an older switcher).
+    """
+    key = read_api_key()
+    req = urllib.request.Request(
+        f"{SWITCHER_URL}/v1/models",
+        headers={"Authorization": f"Bearer {key}"} if key else {},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
     except Exception:
-        return []
+        return None
+    entries: list[dict[str, Any]] = []
+    for item in data.get("data") or []:
+        mid = item.get("id")
+        if not mid:
+            continue
+        meta = item.get("meta") or {}
+        entries.append(
+            {
+                "id": str(mid),
+                "opencode_name": str(meta.get("opencode_name") or mid),
+                "short_name": str(meta.get("short_name") or ""),
+                "requires_gpu_b": meta.get("requires_gpu_b"),
+                "category": str(meta.get("category") or ""),
+                "context": meta.get("context_length"),
+            }
+        )
+    return entries
+
+
+def _command_uses_gpu_b(cmd: list[str]) -> bool:
+    """Client-side mirror of the switcher's legacy GPU_B heuristic (fallback only)."""
+    for i, tok in enumerate(cmd):
+        if tok == "--gpus" and i + 1 < len(cmd) and "B" in str(cmd[i + 1]).upper():
+            return True
+        if tok == "--tp" and i + 1 < len(cmd):
+            try:
+                if int(cmd[i + 1]) >= 2:
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def log_action(kind: str, detail: str) -> None:
+    """Append a one-line audit entry (who/what/when for every selector action)."""
+    try:
+        ACTION_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with ACTION_LOG_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z', time.localtime())} {kind} {detail}\n")
+    except Exception:
+        pass
 
 
 def read_pin_state_file() -> bool:
@@ -234,7 +328,12 @@ def query_switcher_status() -> dict[str, Any] | None:
         return None
 
 
-def switcher_post(path: str, payload: dict[str, Any] | None = None) -> None:
+def switcher_post(path: str, payload: dict[str, Any] | None = None, timeout: float = 60.0) -> tuple[bool, str]:
+    """POST to the switcher. Returns (ok, error_message); never raises.
+
+    Callers MUST surface failures: a swallowed 404/409/429/503 leaves the user
+    with a dead menu and no explanation (the pre-audit behaviour).
+    """
     key = read_api_key()
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     data = None
@@ -243,10 +342,19 @@ def switcher_post(path: str, payload: dict[str, Any] | None = None) -> None:
         data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(f"{SWITCHER_URL}{path}", data=data, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=780.0) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             resp.read()
-    except Exception:
-        pass
+            return True, ""
+    except urllib.error.HTTPError as exc:
+        message = f"HTTP {exc.code}"
+        try:
+            parsed = json.loads(exc.read().decode("utf-8", "replace"))
+            message = str((parsed.get("error") or {}).get("message") or message)
+        except Exception:
+            pass
+        return False, message
+    except Exception as exc:
+        return False, str(exc) or exc.__class__.__name__
 
 
 class V100Indicator:
@@ -259,7 +367,18 @@ class V100Indicator:
         self.status_data: dict[str, Any] | None = None
         self.gpus: list[dict[str, Any]] | None = None
         self.last_alert_ts: float = 0.0
-        self.models: list[str] = read_configured_models()
+        ids, records = read_configured_models()
+        self.models: list[str] = ids
+        self.file_records: dict[str, dict[str, Any]] = records
+        self.display_names: dict[str, str] = {m: r["display"] for m, r in records.items()}
+        self.short_names: dict[str, str] = {m: r["short"] for m, r in records.items() if r["short"]}
+        self.model_categories: dict[str, str] = {m: r["category"] for m, r in records.items()}
+        self.model_contexts: dict[str, int] = {m: r["context"] for m, r in records.items()}
+        self.api_catalog: list[dict[str, Any]] | None = None
+        self._select_lock = threading.Lock()
+        self._select_in_flight: set[str] = set()
+        self._unload_lock = threading.Lock()
+        self._unload_in_flight = False
         self.menu_actions: dict[int, Any] = {}
         self.menu_items: list[tuple[int, dict[str, GLib.Variant], list]] = []
         self._open_menu_ids: set[int] = set()
@@ -273,6 +392,8 @@ class V100Indicator:
         self._last_reroute_alert_ts: float = 0.0
         self._poll_lock = threading.Lock()
         self._poll_in_flight: bool = False
+        self._watcher_registered = False
+        self._watcher_warned = False
 
         self.sni_info = Gio.DBusNodeInfo.new_for_xml(SNI_XML).interfaces[0]
         self.menu_info = Gio.DBusNodeInfo.new_for_xml(DBUSMENU_XML).interfaces[0]
@@ -298,6 +419,11 @@ class V100Indicator:
         GLib.timeout_add_seconds(3, self._schedule_refresh)
 
     def _register_with_watcher(self) -> None:
+        # The watcher (ubuntu-appindicators) may not be up yet on early boot; the
+        # pre-audit code tried exactly once, leaving the tray icon missing for the
+        # whole session (observed on the 2026-12-16 boot). Retry each poll tick
+        # until the registration is accepted. Finite timeout so the main loop can
+        # never be blocked by a wedged bus name.
         try:
             self.bus.call_sync(
                 "org.kde.StatusNotifierWatcher",
@@ -307,16 +433,23 @@ class V100Indicator:
                 GLib.Variant("(s)", (self.unique_name,)),
                 None,
                 Gio.DBusCallFlags.NONE,
-                -1,
+                3000,
                 None,
             )
+            if not self._watcher_registered:
+                self._watcher_registered = True
+                log_action("watcher", "registered")
         except Exception as exc:
-            print(f"Watcher registration warning: {exc}", flush=True)
+            if not self._watcher_warned:
+                self._watcher_warned = True
+                print(f"Watcher registration warning (will retry): {exc}", flush=True)
 
     def _schedule_refresh(self) -> bool:
         # Non-blocking single-flight background poll so 2-3s nvidia-smi TB3 calls
         # never block D-Bus menu responses. Results are handed back to the main
         # thread via MainContext.invoke_full returning False (one-shot, 0% spin).
+        if not self._watcher_registered:
+            self._register_with_watcher()
         with self._poll_lock:
             if self._poll_in_flight:
                 return True
@@ -329,11 +462,14 @@ class V100Indicator:
         try:
             st = query_switcher_status()
             gpus = self.gpus if skip_gpu else query_gpu_telemetry()
-            models = read_configured_models()
+            file_models = read_configured_models()
+            # The running switcher's catalog is authoritative when it answers;
+            # the file parse above is the cold-boot fallback / diff source.
+            api_catalog = fetch_switcher_catalog() if st is not None else None
 
             def _apply() -> bool:
                 try:
-                    self._apply_state(st, gpus, models)
+                    self._apply_state(st, gpus, file_models, api_catalog)
                 except Exception:
                     pass
                 return False
@@ -345,7 +481,9 @@ class V100Indicator:
 
     def _refresh_sync(self) -> None:
         gpus = self.gpus if self._is_menu_open() else query_gpu_telemetry()
-        self._apply_state(query_switcher_status(), gpus, read_configured_models())
+        st = query_switcher_status()
+        api_catalog = fetch_switcher_catalog() if st is not None else None
+        self._apply_state(st, gpus, read_configured_models(), api_catalog)
 
     def _check_thermal_alerts(self) -> tuple[str, str]:
         """Returns (alert_prefix, sni_status)."""
@@ -435,59 +573,156 @@ class V100Indicator:
             return False  # one-shot, do not re-arm
         GLib.MainContext.default().invoke_full(GLib.PRIORITY_DEFAULT, _go)
 
+    def _short_name(self, name: str | None) -> str:
+        if not name:
+            return "None"
+        sn = self.short_names.get(name)
+        if sn:
+            return sn
+        return f"{name[:12]}…{name[-7:]}" if len(name) > 20 else name
+
+    def _display_name(self, model_id: str | None) -> str:
+        if not model_id:
+            return "None"
+        return self.display_names.get(model_id, model_id)
+
+    def _report_result(self, kind: str, ok: bool, message: str, success_note: str) -> None:
+        """Surface every switcher action result: audit log always, notification too."""
+        if ok:
+            log_action(kind, "ok")
+            send_desktop_alert("low", "V100 Switcher", success_note)
+        else:
+            log_action(kind, f"FAILED: {message}")
+            send_desktop_alert("critical", "V100 Switcher action failed", message)
+
+    def _post_load(self, model_id: str) -> None:
+        ok, message = switcher_post("/models/load", {"model": model_id}, timeout=LOAD_POST_TIMEOUT_S)
+        self._report_result(f"load {model_id}", ok, message, f"Loaded {self._display_name(model_id)}.")
+
+    def _on_unload_clicked(self) -> None:
+        """Flat unload action: native yes/no dialog first, POST only on 'yes'."""
+        st = self.status_data or {}
+        target = st.get("active_model")
+        if not target:
+            return
+        with self._unload_lock:
+            if self._unload_in_flight:
+                return  # a confirmation dialog / unload is already running
+            self._unload_in_flight = True
+        try:
+            display = self._display_name(target)
+            if not self._confirm_unload(display):
+                log_action(f"unload {target}", "cancelled at confirmation dialog")
+                return
+            ok, message = switcher_post("/models/unload", timeout=UNLOAD_POST_TIMEOUT_S)
+            self._report_result("unload", ok, message, f"Unloaded {display}.")
+        finally:
+            with self._unload_lock:
+                self._unload_in_flight = False
+        self._schedule_refresh_from_thread()
+
+    def _confirm_unload(self, display: str) -> bool:
+        """Raise a native Ubuntu (zenity/GTK) yes/no modal in front of the screen.
+
+        Returns True only on explicit confirmation. If the dialog cannot run
+        (zenity missing/crashed), the unload is refused and the user is told —
+        safety first for a production-model eviction.
+        """
+        try:
+            proc = subprocess.run(
+                [
+                    "zenity",
+                    "--question",
+                    "--title=V100 Switcher — Unload Model",
+                    "--text=Unload "
+                    + display
+                    + "? The production endpoint will go idle until another model is loaded.",
+                    "--ok-label=Unload",
+                    "--cancel-label=Cancel",
+                    "--defaultcancel",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+        except Exception as exc:
+            send_desktop_alert(
+                "critical",
+                "V100 Unload confirmation unavailable",
+                f"Could not raise the confirmation dialog ({exc}). Unload was NOT performed.",
+            )
+            log_action("unload", f"confirmation dialog failed: {exc}")
+            return False
+        return proc.returncode == 0
+
     def _on_select_model(self, model_id: str) -> None:
         if EJECT_PAUSE_FILE.exists():
             return
-        st = query_switcher_status()
-        if st is not None:
-            switcher_post("/models/load", {"model": model_id})
-            self._schedule_refresh_from_thread()
-            return
-
-        with self._launch_lock:
-            # Re-check inside lock in case another click just started it.
+        with self._select_lock:
+            if model_id in self._select_in_flight:
+                return  # same model already loading/starting; ignore duplicate click
+            self._select_in_flight.add(model_id)
+        try:
             st = query_switcher_status()
             if st is not None:
-                switcher_post("/models/load", {"model": model_id})
+                self._post_load(model_id)
                 self._schedule_refresh_from_thread()
                 return
 
-            self._starting_model = model_id
-            self._schedule_refresh_from_thread()
-            send_desktop_alert(
-                "normal",
-                "Starting V100 Local Lab",
-                f"Launching Open WebUI and loading {model_id}...",
-            )
-            try:
-                self._launch_webui_stack()
-            except Exception as exc:
-                self._starting_model = None
-                send_desktop_alert("critical", "V100 Local Lab Launch Failed", str(exc))
-                self._schedule_refresh_from_thread()
-                return
+            with self._launch_lock:
+                # Re-check inside lock in case another click just started it.
+                st = query_switcher_status()
+                if st is not None:
+                    self._post_load(model_id)
+                    self._schedule_refresh_from_thread()
+                    return
 
-            deadline = time.monotonic() + 30.0
-            while time.monotonic() < deadline:
-                if query_switcher_status() is not None:
-                    break
-                time.sleep(0.5)
-            else:
-                self._starting_model = None
+                self._starting_model = model_id
+                self._schedule_refresh_from_thread()
+                log_action(f"autostart {model_id}", "launching webui stack")
                 send_desktop_alert(
-                    "critical",
-                    "V100 Local Lab Launch Timeout",
-                    f"Switcher (:8100) did not respond within 30s. See {TRAY_LAUNCH_LOG}",
+                    "normal",
+                    "Starting V100 Local Lab",
+                    f"Launching Open WebUI and loading {self._display_name(model_id)}...",
                 )
-                self._schedule_refresh_from_thread()
-                return
+                try:
+                    self._launch_webui_stack()
+                except Exception as exc:
+                    self._starting_model = None
+                    log_action(f"autostart {model_id}", f"LAUNCH FAILED: {exc}")
+                    send_desktop_alert("critical", "V100 Local Lab Launch Failed", str(exc))
+                    self._schedule_refresh_from_thread()
+                    return
 
-            self._starting_model = None
-            switcher_post("/models/load", {"model": model_id})
-            self._schedule_refresh_from_thread()
+                deadline = time.monotonic() + 30.0
+                while time.monotonic() < deadline:
+                    if query_switcher_status() is not None:
+                        break
+                    time.sleep(0.5)
+                else:
+                    self._starting_model = None
+                    log_action(f"autostart {model_id}", "LAUNCH TIMEOUT (switcher silent for 30s)")
+                    send_desktop_alert(
+                        "critical",
+                        "V100 Local Lab Launch Timeout",
+                        f"Switcher (:8100) did not respond within 30s. See {TRAY_LAUNCH_LOG}",
+                    )
+                    self._schedule_refresh_from_thread()
+                    return
+
+                self._starting_model = None
+                self._post_load(model_id)
+                self._schedule_refresh_from_thread()
+        finally:
+            with self._select_lock:
+                self._select_in_flight.discard(model_id)
 
     def _apply_state(
-        self, st: dict[str, Any] | None, gpus: list[dict[str, Any]] | None, models: list[str]
+        self,
+        st: dict[str, Any] | None,
+        gpus: list[dict[str, Any]] | None,
+        file_models: tuple[list[str], dict[str, dict[str, Any]]],
+        api_catalog: list[dict[str, Any]] | None,
     ) -> bool:
         self.status_data = st
         if gpus is not None:
@@ -500,8 +735,35 @@ class V100Indicator:
             self._gpu_miss_count += 1
             if self._gpu_miss_count >= 3:
                 self.gpus = None
-        if models:
-            self.models = models
+        ids, records = file_models
+        if ids:
+            self.models = ids
+            self.file_records = records
+        # Names/categories/contexts: file baseline, overlaid with the live
+        # switcher catalog when it is up.
+        display = {m: r["display"] for m, r in records.items()}
+        shorts = {m: r["short"] for m, r in records.items() if r["short"]}
+        categories = {m: r["category"] for m, r in records.items()}
+        contexts = {m: r["context"] for m, r in records.items()}
+        self.api_catalog = api_catalog
+        if api_catalog is not None:
+            for entry in api_catalog:
+                mid = entry["id"]
+                if entry.get("opencode_name"):
+                    display[mid] = entry["opencode_name"]
+                if entry.get("short_name"):
+                    shorts[mid] = entry["short_name"]
+                if entry.get("category"):
+                    categories[mid] = entry["category"]
+                if entry.get("context") is not None:
+                    try:
+                        contexts[mid] = int(entry["context"])
+                    except (TypeError, ValueError):
+                        pass
+        self.display_names = display
+        self.short_names = shorts
+        self.model_categories = categories
+        self.model_contexts = contexts
 
         alert_prefix, new_sni_status = self._check_thermal_alerts()
         if st is not None:
@@ -511,8 +773,8 @@ class V100Indicator:
                 now = time.monotonic()
                 if now - self._last_reroute_alert_ts >= ALERT_COOLDOWN_S:
                     self._last_reroute_alert_ts = now
-                    src = short_model_name(st.get("last_rerouted_from"))
-                    dst = short_model_name(st.get("last_rerouted_to"))
+                    src = self._short_name(st.get("last_rerouted_from"))
+                    dst = self._short_name(st.get("last_rerouted_to"))
                     send_desktop_alert(
                         "low",
                         "V100 Model Pin Active",
@@ -555,7 +817,14 @@ class V100Indicator:
         new_val = not self._is_pinned()
         write_pin_state_file(new_val)
         if query_switcher_status() is not None:
-            switcher_post("/v1/switcher/pin", {"pinned": new_val})
+            ok, message = switcher_post("/v1/switcher/pin", {"pinned": new_val}, timeout=PIN_POST_TIMEOUT_S)
+            if not ok:
+                log_action("pin", f"{new_val} FAILED: {message}")
+                send_desktop_alert("critical", "V100 Switcher action failed", message)
+            else:
+                log_action("pin", str(new_val))
+        else:
+            log_action("pin", f"{new_val} (switcher down; file state persisted)")
         self._schedule_refresh_from_thread()
 
     def _format_label(self, alert_prefix: str = "") -> str:
@@ -569,26 +838,33 @@ class V100Indicator:
             tp_str = f" | {temps}°C {pwrs}W"
         if st is None:
             if self._starting_model:
-                return f"V100: {alert_prefix}Starting {short_model_name(self._starting_model)}...{tp_str}"
+                return f"V100: {alert_prefix}Starting {self._short_name(self._starting_model)}...{tp_str}"
             return f"V100: {alert_prefix}Off{tp_str}"
         state = st.get("state", "idle")
         active = st.get("active_model")
         target = st.get("target_model")
         sim = "[Sim] " if st.get("gpu_b_reserved") else ""
+        pin = "📌 " if st.get("pin_active_model") else ""
         if state == "loading" and target:
             el = int(st.get("elapsed_seconds") or 0)
             eta = int(st.get("eta_seconds") or 0)
-            return f"V100: {alert_prefix}{sim}Loading {short_model_name(target)} ({el}/{eta}s){tp_str}"
+            return f"V100: {alert_prefix}{sim}{pin}Loading {self._short_name(target)} ({el}/{eta}s){tp_str}"
         if active:
-            return f"V100: {alert_prefix}{sim}{short_model_name(active)}{tp_str}"
-        return f"V100: {alert_prefix}{sim}Idle{tp_str}"
+            return f"V100: {alert_prefix}{sim}{pin}{self._short_name(active)}{tp_str}"
+        return f"V100: {alert_prefix}{sim}{pin}Idle{tp_str}"
 
     def _rebuild_menu(self) -> None:
         self.menu_actions.clear()
         items: list[tuple[int, dict[str, GLib.Variant], list]] = []
         next_id = 1
 
-        def add_item(label: str, enabled: bool = True, cb: Any = None, children: list | None = None) -> int:
+        def add_item(
+            label: str,
+            enabled: bool = True,
+            cb: Any = None,
+            children: list | None = None,
+            extra_props: dict[str, GLib.Variant] | None = None,
+        ) -> int:
             nonlocal next_id
             mid = next_id
             next_id += 1
@@ -599,6 +875,8 @@ class V100Indicator:
             }
             if children is not None:
                 props["children-display"] = GLib.Variant("s", "submenu")
+            if extra_props:
+                props.update(extra_props)
             if cb is not None:
                 self.menu_actions[mid] = cb
             items.append((mid, props, children or []))
@@ -614,10 +892,11 @@ class V100Indicator:
         if st is None:
             add_item("Switcher (:8100): Stopped", enabled=False)
         else:
-            active = st.get("active_model") or "None (Idle)"
+            active_id = st.get("active_model")
+            active = self._display_name(active_id) if active_id else "None (Idle)"
             state = st.get("state", "idle")
             if state == "loading":
-                active = f"Loading {st.get('target_model')} ({int(st.get('elapsed_seconds') or 0)}s)"
+                active = f"Loading {self._display_name(st.get('target_model'))} ({int(st.get('elapsed_seconds') or 0)}s)"
             add_item(f"Loaded: {active}", enabled=False)
             if st.get("gpu_b_reserved"):
                 add_item("GPU_B Reserved (Simulation Active)", enabled=False)
@@ -632,41 +911,147 @@ class V100Indicator:
 
         add_sep()
 
-        # Quick Load / Switch submenu (always enabled, even on cold boot before WebUI starts)
-        sub: list[tuple[int, dict[str, GLib.Variant], list]] = []
+        # Model catalog: the live switcher's /v1/models is the single source of
+        # truth when it is up. The config file serves cold boot (auto-start path)
+        # and is diffed against the API: models present in the file but not in
+        # the running catalog are shown dimmed as "awaiting switcher restart"
+        # instead of being silently offered as loadable.
+        # Models are grouped under high-level category rows (Qwen4, Inkling,
+        # Other...); inside each category they are sorted by context length,
+        # shortest first.
+        gpu_b_reserved = bool((st or {}).get("gpu_b_reserved"))
         active_id = (st or {}).get("active_model")
-        can_select = (not EJECT_PAUSE_FILE.exists()) and bool(self.models)
-        for m in self.models:
-            mid = next_id
+        can_select = (not EJECT_PAUSE_FILE.exists()) and bool(self.models or self.api_catalog)
+
+        def _category_of(model_id: str) -> str:
+            cat = self.model_categories.get(model_id, "")
+            if cat:
+                return cat
+            if model_id.startswith("Qwen4"):
+                return "Qwen4"
+            if model_id.startswith("Inkling"):
+                return "Inkling"
+            return "Other"
+
+        # (model_id, name, enabled, note, category, context)
+        entries: list[tuple[str, str, bool, str, str, int]] = []
+        if self.api_catalog is not None:
+            api_ids = {entry["id"] for entry in self.api_catalog}
+            for entry in self.api_catalog:
+                model_id = entry["id"]
+                requires = entry.get("requires_gpu_b")
+                if requires is None:
+                    # Older switcher without the explicit field: mirror its
+                    # heuristic from the file command; unknowns are gated.
+                    cmd = self.file_records.get(model_id, {}).get("command", [])
+                    requires = _command_uses_gpu_b(cmd) if model_id in self.file_records else True
+                blocked = gpu_b_reserved and bool(requires)
+                entries.append(
+                    (
+                        model_id,
+                        entry["opencode_name"],
+                        can_select and not blocked,
+                        "GPU_B reserved by simulation" if blocked else "",
+                        _category_of(model_id),
+                        self.model_contexts.get(model_id, 0),
+                    )
+                )
+            for model_id in self.models:
+                if model_id not in api_ids:
+                    entries.append(
+                        (
+                            model_id,
+                            self._display_name(model_id),
+                            False,
+                            "awaiting switcher restart",
+                            _category_of(model_id),
+                            self.model_contexts.get(model_id, 0),
+                        )
+                    )
+        else:
+            for model_id in self.models:
+                entries.append(
+                    (
+                        model_id,
+                        self._display_name(model_id),
+                        can_select,
+                        "",
+                        _category_of(model_id),
+                        self.model_contexts.get(model_id, 0),
+                    )
+                )
+
+        # Category rows in first-appearance order; "Other" always last.
+        cat_order: list[str] = []
+        for entry in entries:
+            if entry[4] not in cat_order:
+                cat_order.append(entry[4])
+        cat_order.sort(key=lambda c: c == "Other")
+
+        sub: list[tuple[int, dict[str, GLib.Variant], list]] = []
+        for cat in cat_order:
+            cat_entries = [e for e in entries if e[4] == cat]
+            cat_entries.sort(key=lambda e: (e[5], e[1]))  # shortest context first
+            model_items: list[tuple[int, dict[str, GLib.Variant], list]] = []
+            for model_id, name, enabled, note, _cat, _ctx in cat_entries:
+                item_id = next_id
+                next_id += 1
+                prefix = "● " if model_id == active_id else "   "
+                label = f"{prefix}{name}" + (f" — {note}" if note else "")
+                model_items.append(
+                    (
+                        item_id,
+                        {
+                            "label": GLib.Variant("s", label),
+                            "enabled": GLib.Variant("b", enabled),
+                            "visible": GLib.Variant("b", True),
+                        },
+                        [],
+                    )
+                )
+                self.menu_actions[item_id] = (lambda mid=model_id: threading.Thread(
+                    target=self._on_select_model, args=(mid,), daemon=True
+                ).start())
+            cat_item_id = next_id
             next_id += 1
-            prefix = "● " if m == active_id else "   "
-            props = {
-                "label": GLib.Variant("s", f"{prefix}{m}"),
-                "enabled": GLib.Variant("b", can_select),
-                "visible": GLib.Variant("b", True),
-            }
-            self.menu_actions[mid] = (lambda model_id=m: threading.Thread(
-                target=self._on_select_model, args=(model_id,), daemon=True
-            ).start())
-            sub.append((mid, props, []))
+            sub.append(
+                (
+                    cat_item_id,
+                    {
+                        "label": GLib.Variant("s", cat),
+                        "enabled": GLib.Variant("b", can_select),
+                        "visible": GLib.Variant("b", True),
+                        "children-display": GLib.Variant("s", "submenu"),
+                    },
+                    model_items,
+                )
+            )
         submenu_label = "Load / Switch Model" if st is not None else "Load / Switch Model (Auto-Starts WebUI)"
         add_item(submenu_label, enabled=can_select, children=sub)
 
+        # Unload is a flat item; the destructive step is gated behind a native
+        # Ubuntu (zenity/GTK) yes/no dialog raised in front of the screen.
+        unload_target = (st or {}).get("active_model")
         add_item(
             "Unload Current Model",
-            enabled=(st is not None and bool(st.get("active_model"))),
-            cb=lambda: threading.Thread(target=switcher_post, args=("/models/unload",), daemon=True).start(),
+            enabled=bool(unload_target),
+            cb=lambda: threading.Thread(target=self._on_unload_clicked, daemon=True).start(),
         )
+
+        # Pin: the check state is a native dbusmenu ornament (toggle-type), so
+        # the label text stays perfectly aligned in both states.
         pinned = self._is_pinned()
         pin_label = (
-            "✓ Pin Active Model (Manual Switch Only)"
-            if pinned
-            else "   Pin Active Model (Auto-Switch Enabled)"
+            "Pin Active Model (Manual Switch Only)" if pinned else "Pin Active Model (Auto-Switch Enabled)"
         )
         add_item(
             pin_label,
             enabled=True,
             cb=lambda: threading.Thread(target=self._on_toggle_pin, daemon=True).start(),
+            extra_props={
+                "toggle-type": GLib.Variant("s", "checkmark"),
+                "toggle-state": GLib.Variant("i", 1 if pinned else 0),
+            },
         )
         add_sep()
         add_item(
@@ -708,7 +1093,7 @@ class V100Indicator:
             "Menu": GLib.Variant("o", "/MenuBar"),
             "ItemIsMenu": GLib.Variant("b", True),
             "XAyatanaLabel": GLib.Variant("s", self.label),
-            "XAyatanaLabelGuide": GLib.Variant("s", "V100: Loading Inkling-256K (99/99s)"),
+            "XAyatanaLabelGuide": GLib.Variant("s", "Dual V100 Switcher: live model, GPU telemetry, and load/unload/pin controls"),
         }
         return props.get(prop)
 

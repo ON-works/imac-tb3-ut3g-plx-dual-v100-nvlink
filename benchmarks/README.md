@@ -42,14 +42,69 @@ Verified cross-OS performance measurements across **Ubuntu 24.04.4 LTS** (`6.8.1
   - `1Cat-vLLM` (`--mm-processor-cache-gb 0` workaround for `transformers 5.23.0`): `2511.7 ms` E2E, `4/4` visual checks PASS.
 - **Production Takeaway:** `MTP4` is the best default `TP=2` choice—within `1.5%` of `DFlash2` greedy (`133.72` vs. `135.72 tok/s`), faster at `temp=0.6` (`118.25` vs. `108.68 tok/s`), and retains **`4×` larger FP16 KV capacity** (`51,200` vs. `13,026` tokens).
 
-### B. `Inkling-2-Mini-NVFP4-256K` (`1Cat-vLLM` `TP=2`, Post-`either2` Stress Test)
+### B. `Inkling-2-Mini-NVFP4` (`1Cat-vLLM` `TP=2`, v1.5.5, validated 2026-12-06 vs saved benchmark JSONs)
 
-| Workload | Throughput | Temps / Health |
+**B-1. Single-stream + DSpark7, FP16 `256K` ctx** — `results_v155_256k_fp16_dspark7.json`
+
+| Workload | Throughput | Health |
 | :--- | :---: | :--- |
-| **Single-stream via Open WebUI switcher (`:8100`)** | **`42.60 tok/s`** | `45°C / 48°C`, `0` ECC errors |
-| **`c=4` Parallel Concurrent Stress (`TP=2`)** | **`83.34–85.87 tok/s` aggregate** | `45°C / 48°C`, `0` ECC errors, `0` AER deltas |
+| **`T=0.0` prose / code / math / long_prefill** | **`153.06` / `165.81` / `213.72` / `234.37 tok/s`** | `45°C / 48°C`, `0` ECC, `0` AER |
+| **`T=1.0` prose / code / math** | `139.00` / `163.17` / `198.87 tok/s` | same |
+| **20-prompt quality** | `20/20` PASS | `0` AER / `0` swap |
+| **Needle recall (`16K` / `131K` / `240K`)** | `192.83` / `114.39` / `60.32 tok/s` · `3/3` each | `0` preemptions |
 
-### C. `Qwen2.5-7B-Instruct` — Dual V100 vs. Apple MacBook Pro M1 Max (`64 GB`)
+**B-2. Mixed FP8 `1M` ctx + DSpark7 (960K `3f23aa95`)** — `results_v155_1m_fp8_76d298e2_dspark7_diag.json` + `results_v155_960k_fp8_3f23aa95_dspark7_948k.json`
+
+| Workload | Throughput | Health |
+| :--- | :---: | :--- |
+| **`T=0.0` prose / code / math** | **`156.92` / `160.06` / `199.45 tok/s`** | `45°C / 48°C`, `0` ECC |
+| **20-prompt quality** | `20/20` PASS | `0` AER / `0` swap |
+| **Needle recall (`16K` / `240K`)** | `199.42` / `61.26 tok/s` · `3/3` each | `0` preemptions |
+| **948,502-token needle** | `942.31 prefill tok/s` / `25.01 tok/s` decode · `3/3` | `0` AER / `0` swap |
+
+**B-3. Plain mixed FP8 `1M` ctx (108/432 split-KV), long-context** — `results_v155_split_pass1_S108_C432.json` + `results_v155_1m_fp8_a1_hardened_S108_C432_948k.json` + `results_v155_split_pass3_c4warm240k_S108_C432.json`
+
+| Workload | Throughput | Health |
+| :--- | :---: | :--- |
+| **Plain `1M`, `T=0.0` `prose`/`code`/`math` (`64/256`, `a1_hardened`)** | `107.59` / `107.18` / `107.13 tok/s` | `0` AER |
+| **240K needle (`108/432`)** | `73.80 tok/s` decode · `2,634.28 prefill tok/s` · `3/3` | `0` preemptions |
+| **480K needle (`108/432`)** | `55.59–56.60 tok/s` decode · `1,646.23 prefill tok/s` | `0` preemptions |
+| **948,502-token needle (`108/432`)** | `40.95 tok/s` decode · `951.95 prefill tok/s` · `3/3` | `0` AER |
+| **4 concurrent distinct 240K contexts (`108/432`, overlap)** | **`120.67 tok/s` aggregate** (`91.83` client agg) | `0` preemptions |
+
+(Baseline plain FP8 `64/256` numbers for reference: `240K 64.9`, `480K 45.07`, `950K 29.44 tok/s`, `20/20` — see `results_v155_1m_fp8_a1_hardened.json`.)
+
+**Stale (pre-v1.5.5 256K baseline):** `42.60 tok/s` single-stream via switcher + `83.34–85.87 tok/s` aggregate `c=4` — replaced by the v1.5.5 numbers above.
+
+### C. `Qwen4-35B-A3B-NVFP4` — `1Cat-vLLM` `main` `a040bf6a` (`TP=2`, `SM70`) — validated 2026-12-06
+
+**C-1. "Qwen4 Fast"** — `results_4A_winner_fast_dflash2_gpu.json`
+
+`DFlash2-7` (`block=8`) + 100% GPU-VRAM Engram/PLE + `NV6` custom AR · `253,952` max ctx · `305,452` KV tokens (`FP16` KV) · `gpu=0.92` · `max-num-seqs 8` · `--default-chat-template-kwargs '{"enable_thinking": true}'`
+
+| Workload | Throughput | Health |
+| :--- | :---: | :--- |
+| **`T=0.0` prose / code / math** | **`163.1` / `327.5` / `382.9 tok/s`** | `54–57°C`, `0` ECC |
+| **`T=1.0` prose / code / math** | `110.5` / `232.5` / `298.5 tok/s` | same |
+| **Concurrency `C=4` / `C=8`** | `389.2` / `464.3 tok/s` aggregate | `0` AER / `0` swap |
+| **240K 3-needle** | `195.3 tok/s` decode · `8,564 tok/s` prefill · `3/3` | `0` preemptions |
+| **20-prompt quality + vision/tools/reasoning** | `20/20` PASS, 4/4 images, qwen3_coder tools, qwen3 reasoning | `0` AER / `0` swap |
+
+**C-2. "Qwen4 1M Long"** — `results_4B_winner_1m_mtp4_int8kv.json` + `results_2D_main_mtp4_int8kv_1m.json`
+
+Native `MTP4` + `#1720`/`#1721` (`PROMPT_LOOKUP=1`) + `--ple-offload disk` + `int8_per_token_head` KV · `1,048,576` max ctx · `2,213,660` KV tokens (`INT8`) · `gpu=0.92` · `max-num-seqs 8` · same thinking default as Fast
+
+| Workload | Throughput | Health |
+| :--- | :---: | :--- |
+| **`T=0.0` prose / code / math / code_rewrite** | **`131.5` / `186.7` / `177.3` / `277.4 tok/s`** | `49–52°C`, `0` ECC |
+| **`T=1.0` prose / code / math / code_rewrite** | `125.8` / `177.6` / `168.1` / `216.9 tok/s` | same |
+| **Concurrency `C=4` / `C=8`** | `292.7` / `379.1 tok/s` aggregate | `0` AER / `0` swap |
+| **950K 3-needle** | `97.6 tok/s` decode · `5,256 prefill tok/s` · `3/3` | `0` AER / `0` swap |
+| **20-prompt quality + vision/tools/reasoning** | `20/20` PASS, 4/4 images, qwen3_coder tools, qwen3 reasoning | `0` AER |
+
+(Alternate long profile `2E` = `DFlash2-7` + `--ple-offload disk` + `int8` KV · `1,654,875` KV · 950K `83.25 tok/s` decode — not promoted; see `results_2E_main_dflash2_int8kv_1m.json`.)
+
+### D. `Qwen2.5-7B-Instruct` — Dual V100 vs. Apple MacBook Pro M1 Max (`64 GB`)
 
 | Workload (`ctx=4096, temp=0`) | M1 Max (`Metal` GGUF) | M1 Max (`mlx-lm`) | Dual V100 (`llama.cpp` / `1Cat-vLLM`) | Speedup vs. M1 Max |
 | :--- | :---: | :---: | :--- | :---: |

@@ -33,6 +33,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from prefix_cache_telemetry import PrefixCacheTelemetry, SSEUsageTap
 from urllib.parse import urlparse
 
 import aiohttp
@@ -59,6 +61,12 @@ GPU_B_SIM_LOCK_FILE = os.environ.get(
 
 
 def _spec_uses_gpu_b(spec: "ModelSpec") -> bool:
+    # Explicit config field wins; the command-string sniff below is a legacy
+    # fallback for entries that don't declare it (it misses flags buried inside
+    # launch scripts, e.g. "--tp 2" passed by the script rather than the command).
+    explicit = getattr(spec, "requires_gpu_b", None)
+    if explicit is not None:
+        return bool(explicit)
     cmd = list(getattr(spec, "command", []) or [])
     for i, tok in enumerate(cmd):
         if tok == "--gpus" and i + 1 < len(cmd):
@@ -147,6 +155,10 @@ class ModelSpec:
     command: list[str]
     max_concurrency: int = DEFAULT_MAX_CONCURRENCY
     meta: dict[str, Any] = field(default_factory=dict)
+    # Explicit catalog metadata (optional; additive — omitting preserves old behaviour).
+    short_name: str = ""
+    # None => fall back to the legacy command-string heuristic in _spec_uses_gpu_b.
+    requires_gpu_b: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -217,23 +229,31 @@ def load_catalog(config_path: Path, api_host: str) -> tuple[dict[str, ModelSpec]
     gpu_select = str(raw.get("gpu_select", "AB"))
     specs: dict[str, ModelSpec] = {}
     for model_id, cfg in raw.get("models", {}).items():
-        cmd = [str(part).replace("{api_host}", api_host) for part in cfg["command"]]
+        try:
+            cmd = [str(part).replace("{api_host}", api_host) for part in cfg["command"]]
+            port = int(cfg["port"])
+            health_url = str(cfg["health_url"])
+        except KeyError as exc:
+            raise ValueError(f"Model '{model_id}': missing required field {exc}") from exc
         startup_timeout = int(cfg.get("startup_timeout_seconds", 300))
         max_concurrency = max(1, int(cfg.get("max_concurrency", DEFAULT_MAX_CONCURRENCY)))
+        requires_gpu_b = cfg.get("requires_gpu_b")
         specs[model_id] = ModelSpec(
             model_id=model_id,
             description=str(cfg.get("description", model_id)),
             owned_by=str(cfg.get("owned_by", "v100-local")),
             backend_type=str(cfg.get("backend_type", "llamacpp")),
-            port=int(cfg["port"]),
+            port=port,
             cwd=str(cfg.get("cwd", f"{Path.home()}/v100-llm")),
-            health_url=str(cfg["health_url"]),
+            health_url=health_url,
             startup_timeout_seconds=startup_timeout,
             eta_seconds=int(cfg.get("eta_seconds", max(10, startup_timeout // 3))),
             vram_mode=str(cfg.get("vram_mode", "exclusive_ab")),
             command=cmd,
             max_concurrency=max_concurrency,
             meta=dict(cfg.get("meta", {})),
+            short_name=str(cfg.get("short_name", "")),
+            requires_gpu_b=None if requires_gpu_b is None else bool(requires_gpu_b),
         )
     return specs, ttl_seconds, shutdown_timeout, gpu_select
 
@@ -534,6 +554,10 @@ class SwitcherManager:
                 "vram_mode": spec.vram_mode,
                 "max_concurrency": self._effective_max_concurrency(spec),
                 "loaded": status_value == "loaded",
+                # Additive fields so clients (tray widget) can source names and
+                # GPU_B gating from the live catalog instead of re-reading the file.
+                "short_name": spec.short_name,
+                "requires_gpu_b": _spec_uses_gpu_b(spec),
             },
         }
 
@@ -1838,6 +1862,8 @@ def build_app(manager: SwitcherManager, *, api_key: str | None = None) -> web.Ap
                 pass
         return resp
 
+    prefix_telemetry = PrefixCacheTelemetry()
+
     async def _forward_request(
         request: web.Request,
         spec: ModelSpec,
@@ -1846,32 +1872,57 @@ def build_app(manager: SwitcherManager, *, api_key: str | None = None) -> web.Ap
         assert manager.client_session is not None
         upstream_url = f"http://127.0.0.1:{spec.port}{request.path_qs}"
         headers = _strip_internal_headers(dict(request.headers))
-        async with manager.client_session.request(
-            request.method,
-            upstream_url,
-            data=raw_body,
-            headers=headers,
-        ) as upstream:
-            resp_headers = {
-                k: v
-                for k, v in upstream.headers.items()
-                if k.lower() not in ("transfer-encoding", "connection", "content-encoding", "content-length")
-            }
-            if "text/event-stream" in upstream.headers.get("Content-Type", "").lower():
-                resp = web.StreamResponse(status=upstream.status, headers=resp_headers)
-                await resp.prepare(request)
-                try:
-                    async for chunk in upstream.content.iter_any():
-                        if _client_disconnected(request):
-                            break
-                        await resp.write(chunk)
-                    await resp.write_eof()
-                except (asyncio.CancelledError, ConnectionResetError, aiohttp.ClientConnectionResetError):
-                    pass
-                return resp
+        t_start = time.monotonic()
+        tap = SSEUsageTap()
+        telem_req_id = (
+            prefix_telemetry.submit_request(spec.model_id, spec.port, manager.epoch_id, raw_body)
+            if request.path == "/v1/chat/completions"
+            else None
+        )
+        http_status = 0
+        try:
+            async with manager.client_session.request(
+                request.method,
+                upstream_url,
+                data=raw_body,
+                headers=headers,
+            ) as upstream:
+                http_status = upstream.status
+                resp_headers = {
+                    k: v
+                    for k, v in upstream.headers.items()
+                    if k.lower() not in ("transfer-encoding", "connection", "content-encoding", "content-length")
+                }
+                if "text/event-stream" in upstream.headers.get("Content-Type", "").lower():
+                    resp = web.StreamResponse(status=upstream.status, headers=resp_headers)
+                    await resp.prepare(request)
+                    try:
+                        async for chunk in upstream.content.iter_any():
+                            if _client_disconnected(request):
+                                break
+                            if telem_req_id is not None:
+                                tap.feed(chunk)
+                            await resp.write(chunk)
+                        await resp.write_eof()
+                    except (asyncio.CancelledError, ConnectionResetError, aiohttp.ClientConnectionResetError):
+                        pass
+                    return resp
 
-            body = await upstream.read()
-            return web.Response(status=upstream.status, body=body, headers=resp_headers)
+                body = await upstream.read()
+                if telem_req_id is not None:
+                    tap.feed_json_body(body)
+                return web.Response(status=upstream.status, body=body, headers=resp_headers)
+        finally:
+            if telem_req_id is not None:
+                now = time.monotonic()
+                ttft_ms = (tap.first_chunk_ts - t_start) * 1000.0 if tap.first_chunk_ts is not None else None
+                prefix_telemetry.submit_completion(
+                    telem_req_id,
+                    ttft_ms=ttft_ms,
+                    total_ms=(now - t_start) * 1000.0,
+                    tap=tap,
+                    http_status=http_status,
+                )
 
     async def _stream_waiting_and_upstream(
         request: web.Request,
@@ -1954,27 +2005,50 @@ def build_app(manager: SwitcherManager, *, api_key: str | None = None) -> web.Ap
             assert manager.client_session is not None
             upstream_url = f"http://127.0.0.1:{spec.port}{request.path_qs}"
             headers = _strip_internal_headers(dict(request.headers))
-            async with manager.client_session.request(
-                request.method,
-                upstream_url,
-                data=raw_body,
-                headers=headers,
-            ) as upstream:
-                if upstream.status >= 400:
-                    err_text = await upstream.text()
-                    err_payload = json.dumps({"error": {"message": err_text, "code": upstream.status}})
-                    await resp.write(f"data: {err_payload}\n\ndata: [DONE]\n\n".encode("utf-8"))
-                else:
-                    saw_done = False
-                    async for chunk in upstream.content.iter_any():
-                        if _client_disconnected(request):
-                            raise asyncio.CancelledError("Client disconnected mid-stream")
-                        if b"[DONE]" in chunk:
-                            saw_done = True
-                        await resp.write(chunk)
-                    if not saw_done and not manager._backend_alive():
-                        exec_failed = True
-                        raise BackendFailedError(f"Backend {model_id} terminated unexpectedly mid-stream")
+            t_start = time.monotonic()
+            tap = SSEUsageTap()
+            telem_req_id = (
+                prefix_telemetry.submit_request(spec.model_id, spec.port, manager.epoch_id, raw_body)
+                if request.path == "/v1/chat/completions"
+                else None
+            )
+            http_status = 0
+            try:
+                async with manager.client_session.request(
+                    request.method,
+                    upstream_url,
+                    data=raw_body,
+                    headers=headers,
+                ) as upstream:
+                    http_status = upstream.status
+                    if upstream.status >= 400:
+                        err_text = await upstream.text()
+                        err_payload = json.dumps({"error": {"message": err_text, "code": upstream.status}})
+                        await resp.write(f"data: {err_payload}\n\ndata: [DONE]\n\n".encode("utf-8"))
+                    else:
+                        saw_done = False
+                        async for chunk in upstream.content.iter_any():
+                            if _client_disconnected(request):
+                                raise asyncio.CancelledError("Client disconnected mid-stream")
+                            if telem_req_id is not None:
+                                tap.feed(chunk)
+                            if b"[DONE]" in chunk:
+                                saw_done = True
+                            await resp.write(chunk)
+                        if not saw_done and not manager._backend_alive():
+                            exec_failed = True
+                            raise BackendFailedError(f"Backend {model_id} terminated unexpectedly mid-stream")
+            finally:
+                if telem_req_id is not None:
+                    now = time.monotonic()
+                    ttft_ms = (tap.first_chunk_ts - t_start) * 1000.0 if tap.first_chunk_ts is not None else None
+                    prefix_telemetry.submit_completion(
+                        telem_req_id,
+                        ttft_ms=ttft_ms,
+                        total_ms=(now - t_start) * 1000.0,
+                        tap=tap,
+                        http_status=http_status,
+                    )
             await resp.write_eof()
             return resp
         except (asyncio.CancelledError, ConnectionResetError, aiohttp.ClientConnectionResetError):
@@ -2189,9 +2263,11 @@ def build_app(manager: SwitcherManager, *, api_key: str | None = None) -> web.Ap
     app.router.add_route("*", "/{tail:.*}", handle_passthrough)
 
     async def on_startup(_app: web.Application) -> None:
+        prefix_telemetry.start()
         await manager.startup()
 
     async def on_shutdown(_app: web.Application) -> None:
+        await prefix_telemetry.stop()
         await manager.shutdown()
 
     app.on_startup.append(on_startup)
